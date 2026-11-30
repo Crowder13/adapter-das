@@ -31,7 +31,10 @@ class FlashTop511DeviceTests(unittest.TestCase):
                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
         self.assertIn('_indexpool_supported_device', named_calls('select_indexpool_groups'))
         self.assertNotIn('_indexpool_supported_device', named_calls('select_topk'))
-        self.assertIn('_supported_device', named_calls('select_topk'))
+        self.assertIn('select_topk_candidates', named_calls('select_topk'))
+        candidates = named_calls('select_topk_candidates')
+        self.assertNotIn('_indexpool_supported_device', candidates)
+        self.assertIn('_supported_device', candidates)
 
 
 if __name__ == '__main__':
