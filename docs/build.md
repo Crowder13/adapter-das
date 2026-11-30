@@ -156,5 +156,8 @@ main 线的 nightly 由
 `torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
 `packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源按线路
 各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
-各自分支 push 时上传对应线路的包。`workflow_dispatch` 只构建并保留 artifact，
-不做上传后版本改写。
+各自分支 push 时上传对应线路的包。镜像侧
+[nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
+（`workflow_dispatch` 的 ref 即分支）：main 的 Dockerfile 钉 `0.0.0`（主线），
+发版分支自带只含本线路镜像的 workflow 副本，Dockerfile 钉线路具体版本（如
+`0.1.0`）。手动触发 wheel 构建只保留 artifact，不做上传后版本改写。
