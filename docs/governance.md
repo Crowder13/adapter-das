@@ -511,12 +511,12 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 ### 7.4 版本与门（宿主 / 影子包）
 
 - **影子 dist 版本账已销**（2026-11-09 解耦双 dist 落地）：两包版本线**各自独立**——
-  `sgl-kernel` = 纯影子内核（**main 不定基线**：携带 `0.0.0+hcu.dev0`，**拉出 release
-  分支时定死**，基线跟配对上游**内核线**——例 release/sglang_v0.5.22 已定 `0.4.9+hcu.1`：
-  v0.5.22 树的 `python/sglang/kernels/aot`、依赖 pin 与 engine.py 探针三处一致为
-  0.4.9；单源 `sgl_kernel/version.py`，重配对上游树时基线跟那棵树的 aot 版本走）；
-  `hcu-adapter` = 适配层（`hcu_adapter/` + sitecustomize + vllm entry-points；初始
-  `0.5.22+hcu.1`，编码本线 sglang 配对；单源 `packaging/hcu-adapter/VERSION`）。
+  `sgl-kernel` = 纯影子内核（单源 `sgl_kernel/version.py`）；`hcu-adapter` = 适配层
+  （`hcu_adapter/` + sitecustomize + vllm entry-points；单源
+  `packaging/hcu-adapter/VERSION`）。两包版本号第二位表示线路：`0` = main 主线
+  （`0.0.0+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
+  （`0.2.x`、`0.4.x`…）= vllm 发版线；拉出 release 分支时按线路定死，上游基线不再
+  编入版本号；镜像侧按版本段钉线路（sglang `0.1.*`、vllm `0.2.*`）。
   互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
   禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
   `packaging/build.sh` 用 setup_hip.py 编译 native 内核，并把同一个

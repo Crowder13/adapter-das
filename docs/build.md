@@ -54,7 +54,7 @@ HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能�
 | 项 | 来源 | main 当前值 |
 |---|---|---|
 | 内核基线 | `sgl_kernel/version.py` 的 `__version__` | `0.0.0+hcu.dev0` |
-| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.5.22+hcu.1` |
+| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.0.0+hcu.dev0` |
 | 平台标签 | `dtk<DTK_VER>.torch<torch 主三段数字>` | `dtk2610.torch2130` |
 | 构建戳 | `git rev-parse --short=6 HEAD` + 当前时间 | `<YYMMDDHHMM>.g<commit6>` |
 
