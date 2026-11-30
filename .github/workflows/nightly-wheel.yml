@@ -3,20 +3,25 @@
 
 name: Nightly Wheel
 
-# main 线双 dist：一次构建出 sgl-kernel（setup_hip.py 编译的 native 扩展）
-# + hcu-adapter 两张 wheel，版本在构建期打成
-# +dtk<DTK>.torch<TORCH>.<时间>.g<commit6>，adapter 元数据精确互锁同戳内核，
-# 产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
-# 打包上源只走 main 线（main 分支自己的 nightly-wheel.yml 在 push main 时构建并
-# CIUpload NIGHTLY）：release/sglang_v0.5.22 不再自动打包，也不往 nightly 归档推包，
-# 只保留 workflow_dispatch 手动构建当前分支、保留 artifact。
+# 双 dist：一次构建出 sgl-kernel（setup_hip.py 编译的 native 扩展）+ hcu-adapter
+# 两张 wheel，版本在构建期打成 +dtk<DTK>.torch<TORCH>.<时间>.g<commit6>，
+# adapter 元数据精确互锁同戳内核，产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
+# sglang 发版线（版本 0.1.x，第二位奇数）push sglang0.5.22 时构建并 CIUpload
+# NIGHTLY 上源；workflow_dispatch 只构建并保留 artifact。
 
 on:
+  push:
+    branches:
+      - sglang0.5.22
   # 手动触发构建当前所选分支，不提供 ref 输入（无法手动指定）
   workflow_dispatch:
 
 permissions:
   contents: read
+  # CIUpload --record 上传前需查询关联 PR (只读)
+  pull-requests: read
+  # CIUpload --record 上报需读取 check-run 统计 (只读)
+  checks: read
 
 concurrency:
   group: nightly-wheel-${{ github.ref }}
@@ -68,8 +73,21 @@ jobs:
           echo "=== wheels ==="
           ls -lh dist/*.whl
 
-      # 上源（CIUpload NIGHTLY / --record）只留在 main 线的 workflow 里，
-      # release 上既不自动跑、也没有 dispatch 之外的入口，故这里不再有上传步骤。
+      # 上源只在 push（本分支）时执行；dispatch 手动触发只留 artifact
+      - name: Upload nightly
+        env:
+          CIUPLOAD_PASSWORD: ${{ secrets.PYPI_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            pip install --no-cache-dir ciupload -i https://pypi.sourcefind.cn/release/dtk/
+            CIUpload NIGHTLY \
+              --devpi_url "${PYPI_URL}" \
+              --password "${CIUPLOAD_PASSWORD}" \
+              --dtk_version "${DTK_VER}" \
+              --record \
+              -f dist/*.whl
+          fi
 
       - name: Upload wheels
         uses: actions/upload-artifact@v4
