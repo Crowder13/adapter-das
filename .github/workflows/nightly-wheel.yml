@@ -6,13 +6,13 @@ name: Nightly Wheel
 # 双 dist：一次构建出 sgl-kernel（setup_hip.py 编译的 native 扩展）+ hcu-adapter
 # 两张 wheel，版本在构建期打成 +dtk<DTK>.torch<TORCH>.<时间>.g<commit6>，
 # adapter 元数据精确互锁同戳内核，产物即最终包（不走 CIUpload REPAIR / 上传后改写）。
-# sglang 发版线（版本 0.1.x，第二位奇数）push sglang0.5.22 时构建并 CIUpload
-# NIGHTLY 上源；workflow_dispatch 只构建并保留 artifact。
+# sglang 发版线（版本 0.1.x，第二位奇数）push release/sglang_v0.5.22 时构建并
+# CIUpload NIGHTLY 上源；workflow_dispatch 只构建并保留 artifact。
 
 on:
   push:
     branches:
-      - sglang0.5.22
+      - release/sglang_v0.5.22
   # 手动触发构建当前所选分支，不提供 ref 输入（无法手动指定）
   workflow_dispatch:
 
