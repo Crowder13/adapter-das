@@ -16,7 +16,19 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 以功能和精度为验收标准，性能不设门槛；每日追新推迟到其余优化完成后。
 历史磁盘 text/JIT 补丁逐项迁移，不能把运行时写回源码称为“零修改”。
 迁移函数绑定需测试已缓存别名和 spawn 子进程；仅换 module 属性可能遗漏
-早先的 `from ... import ...`。`dist_bc` 已以保留函数对象和私有 numpy
+早先的 `from ... import ...`。
+
+SGLang spawn workers must select their assigned GPU before common/host bootstrap
+imports AITER or other native GPU libraries. The parent launch context carries a
+private one-use device hint; preserve its yielded logical device, visibility,
+existing callable aliases and parent environment on exceptions. Auxiliary
+non-spawn helpers must not consume the hint as a GPU assignment. See
+`docs/sglang-spawn-device.md` and `tests/adapter/test_sglang_spawn_device.py`.
+The exact CPython resource-tracker helper must return before hardware detection;
+it inherits the host environment but only serves a standard-library pipe. Match
+the original interpreter command, without skipping normal spawn/model commands.
+
+`dist_bc` 已以保留函数对象和私有 numpy
 facade 的运行时桥替代磁盘补丁；不可重新引入 common.py 写回。
 `moe_dualstream_gate` 同样已迁移为保留函数对象的运行时分支适配；
 仅作用于 MoE forward 的私有 capture predicate，不能改全局 capture 状态
@@ -197,6 +209,20 @@ MoE router 的有限分数并列须遵循社区较小专家 ID 优先规则，�
 
 ## 任务路由（做某类事之前先读对应参考文档）
 
+### vLLM 0.33 Layer Split 配套接口
+
+- 用目标 Core 已公开的 parser、platform KV builder 和 worker 初始化接口。
+  Adapter 负责注册、准入、冲突校验和进程生命周期。Plugin 负责选择 builder、
+  解释每层的 owner/接收区、在 worker 分配前应用布局。依赖方向为 Plugin → Adapter。
+- `--enable-layer-split` 合入 `additional_config.hcu_layer_split`。校验
+  `--additional-config` 参数顺序、冲突、静态 EPLB 共存及 worker 收到的配置。
+  PCP1 的 dSpark 草稿只使用自己的配置副本。旧 Adapter 路径继续支持普通部署；
+  在准备发布 Layer Split 的 wheel 或镜像时，核对两仓配套 hooks 和实际解析结果。
+- 验收记录绑定最终 Adapter、Plugin、Core、算子和模型权重的实际来源。分开记录
+  CPU 契约、HCU 路由及数值对拍、已准入的 Graph/前缀/SWA Replay、长输入与
+  HE32、性能和正常退出。默认 RoPE 还需同版本对拍明确的 stock 路线、各算子的
+  实际调用和独立快关。历史环境的通过结果按原来源保留。
+
 vLLM 0.33/gfx936 的 C4 indexer 候选见
 `docs/frameworks/vllm033-sparse-indexer.md`。复用官方 logits/top-k 和 public
 metadata/OOT，不能用伪架构或全局 helper 重绑准入。Graph padding 取 host
@@ -216,6 +242,11 @@ Adapter，优先 public OOT 委托官方 Torch pre/post 和公开 IR RMS；原�
 小批次通过不覆盖大 prefill 舍入差异。capture 后须先 replay 建立基线，
 空 Graph 与非空分开。候选默认 stock；注册、两层缓存、late drift、
 spawn/fork 和四质量维度须留证，CPU lifecycle 不能作为模型/设备通过。
+可选 FlashMLA 的隐式默认须先探测 vendor wheel 与实际 ABI，缺失时保持 stock；
+显式 native 与已发布后的失败锁存仍严格。跨 vLLM 版本的执行桥按真实 call site
+适配，不在仍支持的旧宿主中无条件读取新版私有符号。packed KV 设备夹具须从
+有限输入经官方 writer 生成，并以独立解码/attention 参考检查改输入 replay，
+不能用随机 uint8 的 finite 断言代替合法 KV；细节见 `docs/frameworks/vllm033.md`。
 注册后直接重试遇到非法策略也须锁存失败；恢复配置不得重新准入。
 多个内置 owner 组合时，宿主健康边界须逐个检查；同名函数导入必须独立绑定，
 避免后一次覆盖前一次。回归同时覆盖各 owner 失败和全健康路径。
@@ -228,12 +259,27 @@ vLLM worker/executor/env-cache 覆盖查询归 `bridges.vllm_model_load`，薄 W
 下的真实共享 dispatch，而不只检查 import 成功；详见
 `docs/frameworks/vllm032-post-model-load.md`。
 
+迁移配置模块到 `infra/` 时，配置发现仍须锚定 `sitecustomize.py` 旁的部署根，
+不能随模块目录移动。回归从其他工作目录启动，分别用源码与实际构建的 wheel
+验证根配置、cwd/显式路径优先级及坏配置拒绝，并覆盖双宿主策略解析。
+
 vLLM public registry/extension health 修改先读 `docs/vllm-flash-registry.md`。
 共享 lifecycle 机制放 `runtime_lifecycle.py`，不能长在宿主薄桥内；改动须
 回归双宿主 bootstrap/import 与共享 consumer 契约，并保持真实 vLLM probes。
 回归必须覆盖真实官方 selector 在 clear/foreign 后的拒绝、零实参签名预检、
 精确 report/PID 绑定、sink 失败和错误格式化中实际 fork；不得只直接测 owner
 checker。CPU 生命周期通过不代表 HCU 数值或模型通过。
+薄 Worker 的 CPU 加载夹具应使用 CPU runner 的真实 device 设置 worker.device，
+保留加载后准入和实际 fork/变更入口；缺失字段导致的失败先补齐夹具，不能跳过
+生产准入、伪造 GPU 属性或删除禁止 GPU 查询/初始化的断言。
+CPU selector fixtures must include every backend enum member read by the real
+Adapter route, including FLASHMLA_SPARSE after sparse MLA integration. Keep the
+real capability-owner checks and official delegation assertions; a missing
+fixture member must not be repaired by weakening production selection.
+
+vLLM 0.33 启动顺序夹具须隔离 FP8/INT8 输入量化等独立 provider 的安装入口，
+保留被测 owner 和真实宿主失败锁存。快关默认变化后，回归同时验证未设置、
+显式启用及关闭；CPU capture 标志替身仅验证派发，不能授予设备 Graph 资格。
 
 宿主启动失败须先锁存固定拒绝，再格式化异常；`__str__` 也可能抛
 `BaseException`、重入或 fork。扩展宿主先判原始 fatal 链，再安全生成唯一
@@ -243,6 +289,12 @@ optional 误判为 fatal。保留 callback 原有捕获边界，不新增恢复�
 详见 `docs/vllm-commit-fatal.md` 与测试参考。
 
 > 全仓文档地图与失效信号清单见 `docs/reading-guide.md`（新会话先读它）。
+
+CI 宿主标签只选择额外 HCU 车道，不排除公共检查：`sglang`/`ci-sglang`
+（兼容 `ci-hcu`）与 `vllm`/`ci-vllm` 各自触发宿主车道，`ci-all` 同跑。
+公共 CPU workflow 同时保留 common/bootstrap/lifecycle 契约，HOSTnone 并隐藏设备。
+标签事件核对 `github.event.action`，不能把 `labeled` 当作 event_name；不同标签
+的 concurrency 组隔离。完整触发矩阵与一次触发语义见 `docs/ci.md`。
 
 | 你要做的事 | 先读 |
 |---|---|
@@ -260,6 +312,7 @@ optional 误判为 fatal。保留 callback 原有捕获边界，不新增恢复�
 | 加/改算子档位实现文件（命名/归档） | `docs/governance.md` §3b + `python tools/gen_tier_matrix.py`（档位矩阵随 catalog 同 commit） |
 | vLLM 0.32 平台、attention/MLA backend 选型 | `docs/frameworks/vllm032.md` + `docs/governance.md`（先区分普通/MLA/Sparse MLA，保持真实架构能力） |
 | vLLM 0.33 升级、公开后端与版本准入 | `docs/frameworks/vllm033.md`（版本门通过不代表 ABI/设备通过；官方没有旧 fork 的 Flash 私有 hooks，须核对公开 provider 接口；INT8 专家准入不得扩大到其他格式） |
+| vLLM 0.33 BF16/FP16 AITER MoE | `docs/frameworks/vllm033-aiter-moe.md`（复用平台 HCU 身份，不维护单独架构白名单；按 vendor raw 布局能力准入，启动 padding 不导入 vendor；缓存含 PID/dtype/激活/专家尺寸，缺能力拒绝、异常传播；保持 raw 权重与官方选型/Graph，CPU 架构契约不代表该卡实测通过） |
 | vLLM HCU 架构清单 | `docs/frameworks/vllm033.md`（`gfx928/gfx92a/gfx936/gfx938`；身份匹配与 Core DTK 编译清单一致，provider 能力仍按各架构证据单独准入） |
 | vLLM 扩展发布状态后失败 / 捕获错误后继续 / fork 健康 | `docs/vllm-commit-fatal.md` + `docs/governance.md` §7.2（干净 optional 失败仍可继续；显式 commit-fatal 不得恢复或伪装回滚） |
 | 需求/任务领取 | 任务跟踪不走仓内看板（board.md 已移除），归 MR 与团队现用任务系统；协作红线见 `docs/governance.md` §7 |
@@ -336,3 +389,54 @@ skills/hcu-adapter-dev/  本 skill
   skill/对应参考文档，不等最终总结；一次性环境日志只留验证证据。README
   是指针型入口，静态资产表只活在 catalog/models.md（已立规约：README
   不维护清单、不留本地任务编号）。
+
+Runner registry fork guards run before acquiring locks; rebuild child locks and reject inherited active registrations. Recheck process/ownership after predicates and factories, including false matches and successful returns. Regression tests cover a real fork with another parent thread holding the lock and forks inside callbacks.
+
+MiniMax 新能力的环境治理：新功能不再引入私有 env；适用契约内的性能路径默认启用，数值 dtype/后端及制品输入使用公开配置。调试 capture/逐批布局/路由注解应从生产调用链移除；加载凭据、ABI 与同代 IPC 校验属于正确性契约，不能一并删除。参见 `docs/env-vars.md` 的 MiniMax 部署边界及独立 Plugin 的 `docs/minimax31_configuration.md`。
+
+原生 SGLang diffusion 优先公开 OOT，保留真实 HIP 能力；不得补造 vendor
+属性。独立 worker registry 与 local-rank 设备合同须实际验证；可选 provider
+按既有 ABSENT/deny 表达缺失，不能让通配 stub 造成能力探测假阳性。
+平台与部署见 `docs/image-dtk2610.md` §8，非分页 attention 见
+`docs/dense-flashattention.md`；partial RoPE、输出布局、预导入消费者和
+变输入 Graph 的回归要求见 `references/test-suite.md`。原生崩溃先定位栈，
+部署规避须回到原模型验证，一次性调试过程留任务证据。
+
+Non-MX vLLM/plugin paged MQA uses the explicit provider seam in
+`docs/frameworks/vllm033-paged-mqa.md`. Do not reuse a same-named MX-only
+DeepInfer provider or SGLang preshuffled reader: page64 FP8 payload plus
+page-tail FP32 scales is a distinct layout. CPU contract success is not
+HCU Graph/model qualification; keep the catalog candidate until those gates pass.
+
+
+For the opt-in vLLM paged-MQA Triton provider, preserve the generic ABI when
+native stride/alignment assumptions do not hold (especially strided lengths
+and unaligned cache offsets). Core's result aliases workspace and has undefined
+padding: return out-of-place masked output, test result ownership and changing
+inputs under Graph replay, and never reset Core workspace state in production.
+Use existing HCU_CONFIG and keep catalog/UI/tier-matrix synchronized.
+
+When adding an opt-in candidate backend, retain the original backend ordering
+for the config wizard and set the matching explicit UI default; otherwise
+Enter/export can disagree with the runtime default. Test default/no-op export
+and explicit candidate export separately.
+
+
+### vLLM community DFly Core compatibility
+
+For HY4 Flash DFly, pin and inspect the Core from PR #68296. Stock v0.33
+without DFly registration is not made compatible by a model import or by the
+non-MX paged-MQA bridge. The mHC delayed-pre bridge accepts only its inspected
+legacy ABI or the exact optional trailing `fn_packed=None` ABI; use dense `fn`
+as the official native fallback does. Never loosen it to arbitrary `**kwargs`,
+change math or advertise a packed fast path. See
+`docs/frameworks/vllm033-paged-mqa.md` for this separate compatibility gate.
+
+Core033 HiSparse target-only provider: read `docs/frameworks/vllm033-hisparse.md`.
+Use the explicit `ensure_hisparse_ops()` seam and paired native build; ordinary
+import must not load/JIT or inspect a device. CUDA schemas/impl are absent under
+USE_ROCM, so refuse partial registration/schema drift rather than fake capability.
+Metadata uses no hardware subgroup collectives; software copy groups are not
+warp32 assertions. Resolve mapped pinned-host aliases and preserve async lifetime.
+Carry #69057 valid-front packing for counts+attention on both resident-only and
+swap paths without migrating the newer owner ABI. DFly and Graph stay unqualified.

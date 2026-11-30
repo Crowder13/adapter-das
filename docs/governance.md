@@ -10,7 +10,7 @@
 > 新后端、新机制）以 **plugin 形态**承载——plugin 是与 adapter **不同的
 > 代码仓**，经上游 seam / 注册机制接入，其代码不进本仓。两条线如果混进
 > glue 单体，就是历史上"同一个算子好几个库都有"的土壤。
-> 配套机制代码：`hcu_adapter/registry.py`（运行时注册表 + dump）、
+> 配套机制代码：`hcu_adapter/infra/registry.py`（运行时注册表 + dump）、
 > `ci/l0_gate.py`（三条静态规约）。本文的每条 HARD 规则都应能被 L0 检查。
 
 ## 0. 目标终态（薄入口 + 宿主分发 + 双仓边界）
@@ -24,7 +24,7 @@
 运行时 seam、函数换绑与进程内适配仍可用于恢复上游行为。
 
 - `sitecustomize.py` 固定为三行自动加载入口，只调用
-  `hcu_adapter.bootstrap.install()`；宿主探测和 common/host 顺序由
+  `hcu_adapter.infra.bootstrap.install()`；宿主探测和 common/host 顺序由
   `bootstrap.py` 负责，宿主实现位于 `hcu_adapter/bridges/`。
 - 判据一句话：**改官方代码行为**（换绑、断言放宽、判定词 wrap）是行为
   还原手段，其实现体留在本仓、按宿主放入 `hcu_adapter/bridges/`，按算子/
@@ -76,7 +76,7 @@ CUDA 语义的调用面，把每个符号路由到 HCU 侧最合适的实现：
 - 性能在"跑通"之后按 §3 裁决链逐点做：triton 先行产物转 ref 备胎，
   lightop/aiter 等价核就位后路由切 vendor（catalog 状态演进）。
 
-**落地形态（2026-10-12 bw7 首验）**：`hcu_adapter/platform_seam.py`
+**落地形态（2026-10-12 bw7 首验）**：`hcu_adapter/infra/platform_seam.py`
 （编排器在 sitecustomize 最先调它——`common.py` import 时就用 is_hip()
 冻结 FP8_E4M3_MAX，判定函数必须抢在所有 sglang import 前换掉）。合成态
 三原则：**模型层 CUDA 语义 + 内核层 HIP 真值 + 硬件层不动**——只翻
@@ -99,13 +99,13 @@ import、特性探测 hasattr 恒真、dlpack/numpy 标量、JIT hipcc nvcc-isms
 | **内核库** `sgl_kernel/*.py` | adapter | 算子的数值实现（triton 首档 / vendor 封装 / torch 兜底）与宿主 ABI 影子面 | 依赖 sglang 内部模块（保持 framework-free） |
 | **宿主桥** `hcu_adapter/bridges/<host>.py` | adapter | 宿主级行为还原 glue、ABI 适配和安装顺序；common 只放跨框架守卫 | 数值内核；把一个宿主的补丁装进另一个宿主；上游没有的新能力 |
 | **算子/机制桥** `hcu_adapter/<域>.py` | adapter | 函数换绑、断言放宽、判定词 wrap——install() 入口 + 开关 + register 登记 | **任何数值逻辑**（数学放内核库）；上游没有的新能力（那归 plugin 仓） |
-| **分发器** `hcu_adapter/bootstrap.py` | adapter | 探测宿主 + 先 common 后唯一宿主桥；失败隔离 | 具体桥实现、宿主 eager import、数值逻辑 |
-| **自动入口** `sitecustomize.py` | adapter | `from hcu_adapter.bootstrap import install; install()` | 探测、分支、桥实现 |
+| **分发器** `hcu_adapter/infra/bootstrap.py` | adapter | 探测宿主 + 先 common 后唯一宿主桥；失败隔离 | 具体桥实现、宿主 eager import、数值逻辑 |
+| **自动入口** `sitecustomize.py` | adapter | `from hcu_adapter.infra.bootstrap import install; install()` | 探测、分支、桥实现 |
 | **上游 seam** | sglang / vLLM（各自机制） | 正式插件接入。sglang：`--quantization`、attention-backend registry、moe-runner-backend 等（entry_points 组 `sglang.srt.plugins`）；vLLM：`platform_plugins` / `general_plugins`（§7.2，Adapter 独占注册） | — |
 | **plugin** | **独立仓** | 上游没有的新能力，目的即性能优化：算子融合、专项内核、新后端、新调度机制；优先经上游 seam 接入，无 seam 时提供自己的注册入口 | 把行为补丁反向塞回 adapter 职责面 |
 
 一句话红线（L0 `glue-numerics` 强制）：**算子数学只准出现在内核库；
-`sitecustomize.py`、`hcu_adapter/bootstrap.py` 与 `hcu_adapter/bridges/*.py`
+`sitecustomize.py`、`hcu_adapter/infra/bootstrap.py` 与 `hcu_adapter/bridges/*.py`
 不 import triton、不出现 `@triton.jit`、不引用 `tl.*`。**
 
 ## 2. 算子的两个角色（解决"重复实现"）
@@ -159,7 +159,7 @@ import、特性探测 hasattr 恒真、dlpack/numpy 标量、JIT hipcc nvcc-isms
 [operator-requests.md](operator-requests.md) 标准提报——契约锚定上游
 sglang 符号面，shim 妥协不进契约。
 
-全局翻转平台身份（把 `is_hip` 判定改成 `is_cuda`）**禁止**：它把所有
+§0.5 的 CUDA 语义由集中平台层及已审计的语义护栏提供。域桥自行全局翻转平台身份（把所有 `is_hip` 判定替换成 `is_cuda`）**禁止**：它把所有
 `elif _is_cuda:` 的不可移植分支（flashinfer/trtllm 独有符号）一并打进
 导入路径，且砍断依赖 `is_hip()=True` 的正常分支（fnuz 表、gfx workaround）。
 逐条放宽 + 已验证实现背书，是一个个来的。
@@ -174,7 +174,7 @@ sglang 符号面，shim 妥协不进契约。
 1. **具体实现文件 = `<op>[_<变体>]_<tier>`**，tier 词表封闭：
    `emu`（torch 直算/仿真臂）· `triton`（自研 triton）· `cpp`（C++ JIT）·
    `fork`（vendor 源码 fork 承接）· `ref`（诊断参照，位置约束见 §2）；
-   vendor 库绑定安装器用**库名**：`aiter` / `lightop` / `dtk` / `rccl`（通信库）。
+   vendor 库绑定安装器用**库名**：`aiter` / `lightop` / `boltops` / `dtk` / `rccl`（通信库）。
    例：`conv1d_update_emu` · `mqa_logits_triton` · `paged_attn_cpp` ·
    `quant_aiter` · `deep_gemm_dtk`。**平台词（hip/cuda/rocm）不算档位**，
    禁作实现后缀。
@@ -183,7 +183,7 @@ sglang 符号面，shim 妥协不进契约。
    `_vendor`（`fa_vendor`、`mqa_vendor`）。前缀为主题而非档位的机制
    补丁不受限（`triton_libdev` / `triton_pdl` = 补 triton 编译栈本身，
    非 triton 档实现）。
-3. **同族实现共享 op 词根**：`paged_mqa_logits` 家族 =
+3. **新增同族实现共享 op 词根**。以下是当前 `paged_mqa_logits` 家族的历史名称，不是新文件命名示例：
    `dsa_mqa_logits_emu` / `mqa_logits_emu` / `mqa_logits_triton` /
    `mqa_vendor`——一眼可辨全家族档位覆盖与缺口。
 4. **`_ref` 红线**：ref 文件只准被 `tests/` 引用（§2）；生产路径出现
@@ -192,16 +192,40 @@ sglang 符号面，shim 妥协不进契约。
    （elementwise / moe / gemm_fp8 …）；包内自研 helper 同样适用本规范
    （`paged_attn_triton` / `paged_attn_cpp` / `fa_varlen_triton`）。
 
-6. **DeepInfer 内核门面与机制豁免清单**（与 L0 同步）：
+6. **内核门面与机制豁免清单**（与 L0 同步）：
    - `gemm.py`、`gather.py`、`norm.py`、`index_ops.py`：校验或选择后端的门面。
    - `fused_transform.py`：按原有顺序组织 norm/RoPE/量化、输出写回和缓存写入的复合执行门面；
      单档位 RoPE 与 KV 计算分别位于 `rope_{emu,lightop}`、`kv_cache_emu`。
    - `runtime_config.py`：宿主侧配置、对齐规则及运行参数状态，无张量数值实现。
+   - `pcp_rope_policy.py`：统一解析 vLLM PCP Q RoPE 和 inverse RoPE 的启动策略。
    - `lightop_usage.py`：共享调用计数机制，无张量数值实现。
+   - `pcp_dspark.py`：组织 vLLM V4.1 PCP 推测解码的压缩历史、环形槽位元数据与回滚；
+     复用 Core 的压缩和注意力实现。
+   - `mhc_mega.py`：校验 DeepGEMM Mega mHC 的绑定和 ABI，管理 packed Fn 与工作区，
+     组织厂商算子与现有 BF16 collapse 的交接。
+   - `hisparse.py` / `_hisparse_abi.py`：显式 native 加载、Core033 ABI 校验与 schema 数据，
+     不含张量计算或 import-time 编译；实现/build spec 为 `hisparse_cpp`。
    L0 对 `hcu_adapter/kernels/` 按此清单或档位后缀检查；新增豁免需同步说明职责。
 7. **实现文件档位与配置值分开管理**：`_emu` 是 Torch/仿真实现的文件后缀；
    已发布的后端选择值 `torch` 仍是合法配置值，不是文件命名档位。
    结构整理不修改 catalog 算子键、配置默认或已接受的配置值；此类接口迁移须单独评审。
+8. **运行时零降级（2026-11-19 定，lizhg 拍板）**：运行路径禁止一切
+   try-catch 式降档——native→triton→torch 梯子、vendor one-strike
+   （失败置 None 落下一档）、"无调优配置→stock triton (log-once)"、
+   桥安装失败静默走上游，均属违规。合法形态：**启动期一次性解析**到
+   唯一实现档（按静态平台事实的 auto 规则属选择、非降级），解析结果
+   集中打印（P7：serve 启动一次、一行一算子 op→档→依据→安装状态；
+   安装链碎行降 INFO 默认静默，仅 WARNING+ 出声，`HCU_ADAPTER_LOG`
+   显式放开），该档运行期故障带算子名硬报错。性能问题的第一排查步
+   是对比 tier 解析表——静默降级让"实际跑的什么档"不可考，此为
+   本条立法动机。serve 地板：native 必需（`HCU_REQUIRE_NATIVE` 硬门）
+   且最低 triton；一切运行（L1 测试与推理）均在 HCU 上，无 CPU 本地面。
+9. **emu = 开发期数值对拍工具（2026-11-19 定）**：emu 档退出运行时
+   路由（auto 规则不得落 emu；配置 emu = 解析期报错）。保留两个合法
+   场景：算子开发期 emu×triton 手工对拍（用例保留 `emu_parity` mark，
+   CI deselect，nightly/手工单算子可跑）；CI 数值对拍只跑 triton×vendor
+   双档互证，triton-only 算子 CI 跳过对拍。triton-only 算子的清零
+   （补 triton 或寻源 vendor）见 `docs/tier-disposition.md` 处置表。
 
 ## 4. 运行时注册表与 dump（"现在谁在跑"必须一行可答）
 
@@ -360,7 +384,7 @@ PR#17 实证），重则不炸、出数值/维度错（KV 布局类语义）。�
 
 存量锚点增量补登，首批范本（本节落文同笔）：
 
-- `hcu_adapter/platform_seam.py::_replace_version_gates`（①双命名空间）：
+- `hcu_adapter/infra/platform_seam.py::_replace_version_gates`（①双命名空间）：
   版本门冻结于 utils.common，包级 `from .common import *` 拷贝两树皆有；
   ≤v0.5.22 无人在 import 期经包命名空间调用（patch common 即够），
   main@fd19cfb 起 kda 后端链经包拷贝调用 → common+pkg 双命名空间同补；
@@ -432,7 +456,7 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 ### 7.2 双宿主共建边界
 
 进程内 lifecycle/health 事务实现在 framework-free 的
-`hcu_adapter/runtime_lifecycle.py`；宿主桥只注入 action ID / 公开错误类型及
+`hcu_adapter/infra/runtime_lifecycle.py`；宿主桥只注入 action ID / 公开错误类型及
 启动、选型编排。共享锁、inflight、report 绑定、fork 与失败锁存不可拆成
 相互反调的宿主/owner 锁。共享回归同时覆盖双宿主 Adapter bootstrap/import
 契约与独立 consumer 生命周期；不得把它宣传为新增 SGLang engine 激活功能。
@@ -452,7 +476,7 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   `bridges/vllm.py` 禁 import sglang（common 与包内机制层禁宿主已由 §1 覆盖）；
 - **vLLM 扩展宿主权责边界（extension API v1）**：Adapter **独占**
   `vllm.platform_plugins` / `vllm.general_plugins` 两个官方入口；独立 plugin
-  经 `hcu_adapter.extensions` entry-point 组接入，只交付可选优化实现
+  经 `hcu_adapter.extensions` entry-point 组接入（实现位于 hcu_adapter/infra/extensions.py，协议名不随文件迁移变更），只交付可选优化实现
   （`ExtensionSpec` + 实现），不得复制版本/平台/DTK 门禁——宿主适配只有
   一个启动裁决点。激活发生在版本、平台和 DTK runtime guard **之后**；
   optional 扩展的干净准备失败降级为进程内报告，显式 required 扩展/capability
@@ -493,11 +517,14 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   0.4.9；单源 `sgl_kernel/version.py`，重配对上游树时基线跟那棵树的 aot 版本走）；
   `hcu-adapter` = 适配层（`hcu_adapter/` + sitecustomize + vllm entry-points；初始
   `0.5.22+hcu.1`，编码本线 sglang 配对；单源 `packaging/hcu-adapter/VERSION`）。
-  互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+hcu.<戳>]` 精确等号，禁止 `>=`/`~`。
-  构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：`packaging/build.sh`
-  给两张 wheel 传同一个 `DAS_BUILD_STAMP=<时间>.g<commit>`（渲染为
-  `+hcu.<时间>.g<commit>`），带戳内核与 adapter 依赖逐字互锁；无戳（可编辑/开发安装）
-  时退化为内核公共版本等号。
+  互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
+  禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
+  `packaging/build.sh` 用 setup_hip.py 编译 native 内核，并把同一个
+  `DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>`（native 扩展的 ABI 标签）和
+  `DAS_BUILD_STAMP=<时间>.g<commit>` 传给两张 wheel（渲染为
+  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>`），内核与 adapter 依赖逐字互锁；
+  无戳时平台标签仍保留（精确等号），只有直接 `pip wheel` 的纯 python 变体
+  （测试/开发）才退回 `+hcu.<戳>` 或内核公共版本等号。
   `ci/l0_gate.py` 与 `packaging/build.sh` 双重校验。当初评估解耦的结论：单
   wheel 让"双宿主适配层挂单宿主内核名"，拆分后 sgl-kernel 的用法与语义与上游
   内核包对齐（独立内核包，谁需要谁装）；**复评触发条件**：官方
@@ -522,7 +549,40 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 | `sgl_kernel/` | SGLang 宿主 ABI 契约层；影子包名称由上游锁定 | 契约文件按 §3b 豁免；不为本次 DeepInfer 整理改动此目录 |
 | `hcu_adapter/` 顶层 | 历史 SGLang 侧桥接实现，以及多宿主共用的配置、registry、引导等机制 | 现有实现按任务逐步整理，新计算实现不再增加顶层平铺文件 |
 | `hcu_adapter/kernels/` | 当前由 DeepInfer 桥消费的上游契约实现；不依赖宿主模型类 | 新计算实现进入此目录，使用算子族＋档位命名；门面须有真实校验、选位或组合职责 |
+| `hcu_adapter/bridges/` | 宿主绑定、安装与契约分发；**按宿主分文件**（判据见下表） | 绑定与分发归此层；不放纯计算实现 |
 | `hcu_adapter/bridges/_deepinfer/` | DeepInfer 宿主绑定、安装和契约分发 | `tilelang_ops.py`、`tile_kernels.py` 对接上游符号面；不放纯计算实现 |
+| `hcu_adapter/features/<族>/`（新设） | 单个模型/量化/特性族的全部专属文件（数学+接线+注册内聚） | 判据：删除该特性后文件即无意义的，按族归此；**族是搬家最小单位**（单文件不迁） |
+| `hcu_adapter/infra/`（新设） | 跨特性公共机制：env/registry/bootstrap/JIT 缓存/atomic_io/configs | 判据：两个以上特性族共用的非计算件归此 |
+
+## 宿主绑定归属判定（bridges 内部结构，2026-11-18 定）
+
+装载分发链已定形：`sitecustomize → bootstrap.install() → bridges/common →
+bridges.<host>`（按 `HCU_ADAPTER_HOST` 分发）。文件归属按**宿主指向**判定，
+四类互斥：
+
+1. **框架专属桥**：只服务一个宿主的接线——命名强制 `sglang_*.py` /
+   `vllm_*.py` 前缀（vLLM 侧已按此分文件；sglang 侧从巨石 `sglang.py`
+   按注释编号节切分为 `sglang_<topic>.py`，主文件保留 install 编排与公共件）；
+2. **框架无关件**：两个宿主共同消费的守卫/机制（如 `bridges/common.py`
+   跨框架 guards）——无前缀命名，任何宿主桥可 import；
+3. **平台机制面**（`_deepinfer/` 等）：vendored 后端绑定，按后端名组织，
+   不按宿主；
+4. **新宿主接入**：先立 `bridges/<host>.py` 分发入口与命名前缀，再写专题。
+
+**接线面（顶层散布的宿主换绑文件）的去处**：框架专属语义 → 并入
+`sglang_*.py` 专题；模型/特性专属 → `features/<族>/`。判据问句按序：
+是数学实现？→ `kernels/`；是特性专属？→ `features/<族>/`；是宿主接线？→
+`bridges/sglang_*`；是跨族公共件？→ `infra/`。
+
+**约束与回退条款**（2026-11-18 全量迁移收官，转为全面约束）：
+- L0 目录归属检查为**全面约束**：新文件即刻受约束；存量豁免白名单已随
+  全量迁移清零（13→0，2026-11-18），任何顶层计算件回潮即 RED；
+- 搬家以"族"为最小单位；`features/<族>/` 存在时顶层同名前缀文件必须为 0
+  （L0 家族完整性检查）；
+- 改旧顶层文件不强制顺手搬家（避免无关 diff 污染）；以特性为主题的 MR
+  触发整族归家条款；
+- 迁移模块时同步 bridge import、catalog `impl` 路径、plugin 导入及
+  provider 身份检查（原文条款继续适用）。
 
 `kernels/` 独立命名空间避免导入 `sgl_kernel.__init__` 时提前启动 SGLang 的
 AOT/stub 注册。当前消费方是 DeepInfer；未来其他宿主复用时，仍需各自 bridge
@@ -530,6 +590,10 @@ AOT/stub 注册。当前消费方是 DeepInfer；未来其他宿主复用时，�
 
 新算子计算代码只进入 `kernels/`，`bridges/` 只保留绑定、安装和契约分发。
 L0 检查档位命名与绑定层数值代码；代码评审还需检查职责，L0 GREEN 不代表目录归属免审。
+文件整理前先记录唯一实现所有者、全部消费者、注册目标、装配顺序和退役条件。静态 AST 相同、零静态引用或重复注册目标只能作为审计候选，不能直接判定可删除；多个合法包装须显式保留顺序，fallback 保留当前有效基线。
+
+涉及算子实现或分发变更前，先完成原生完整 prefill/decode profile；任务包含 MTP、Graph 时一并覆盖，并核对各并行组实际处理请求的 rank。逐分支对照框架入口、adapter/plugin、实际库/API/设备内核，以及参数、shape/stride、dtype、权重与缓存布局、量化/scale、累加、残差、舍入和索引顺序。记录容器实际包路径、版本/提交、哈希和 ABI。每项标明“已对齐 / 存在差异 / 未验证”；未关闭项先补齐。迁移后以同一实际输入比较输出和必要中间量，Graph 验证更换输入后的重放，再推进整模型复测与性能工作。
+
 不符合分层的变更应在 L0/评审阶段打回。跨层别名壳与无职责的旧路径转发不再保留；
 迁移模块时须同步 bridge、catalog、plugin 导入及 provider 身份检查。
 
