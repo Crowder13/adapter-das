@@ -514,9 +514,9 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   `sgl-kernel` = 纯影子内核（单源 `sgl_kernel/version.py`）；`hcu-adapter` = 适配层
   （`hcu_adapter/` + sitecustomize + vllm entry-points；单源
   `packaging/hcu-adapter/VERSION`）。两包版本号第二位表示线路：`0` = main 主线
-  （`0.0.0+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
+  （`0.0.1+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
   （`0.2.x`、`0.4.x`…）= vllm 发版线；拉出 release 分支时按线路定死，上游基线不再
-  编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.0`（主线），发版分支在
+  编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
   自己的 Dockerfile 里钉具体线路版本（如 sglang 线 `0.1.0`、vllm 线 `0.2.0`）。
   互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
   禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
