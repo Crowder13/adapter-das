@@ -441,8 +441,8 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
 
 - 双包版本号第二位表示线路：`0` = main 主线（`0.0.0+hcu.dev0`），奇数
   （`0.1.x`、`0.3.x`…）= sglang 发版线，偶数（`0.2.x`、`0.4.x`…）= vllm 发版线；
-  上游基线不再编入版本号；镜像侧按版本段钉线路（sglang `0.1.*`、vllm `0.2.*`），
-  同批内核仍按 `==` 精确互锁；
+  上游基线不再编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.0`（主线），
+  本发版线在 `docker/Dockerfile.sglang` 里钉 `0.1.0`；同批内核仍按 `==` 精确互锁；
 - vLLM 支持门现钉 v0.32.0 release line（`bridges/vllm.py`）；抽 common 时
   sglang 线同享"不支持在选择前 fail"；
 - **已知悬案**：vLLM platform plugin 在本栈 import order 下挂死（nmz26

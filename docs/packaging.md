@@ -30,8 +30,8 @@
 - `.<stamp>`：`<YYMMDDHHMM>.g<commit6>`（构建时刻 + 源码提交号），只在
   `build.sh` 默认路径出现，用于把包精确追溯回某次构建。
 
-对应关系一句话：**adapter 的 public 对齐上游 sglang release，内核的 public 走内部
-内核线；两张的 `dtk/torch` 段必须与部署容器一致，`stamp` 必须两张相同。**
+对应关系一句话：**adapter 的 public 是线路号（0 / 奇数 / 偶数），内核的 public 走
+内部内核线；两张的 `dtk/torch` 段必须与部署容器一致，`stamp` 必须两张相同。**
 
 ## 包内数据文件
 
