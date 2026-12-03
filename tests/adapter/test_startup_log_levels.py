@@ -109,7 +109,7 @@ PER_PROCESS = {
     "kernels/mhc_aiter.py load_provider AITER TileLang mHC enabled but pre_big_f",
     "kernels/mhc_aiter.py load_provider AITER mHC capability %s absent; this rou",
     "kernels/mhc_mega.py _count_prepare mHC mega Fn has no mutation version; rep",
-    "kernels/mla_decode_rope_triton.py qualify_inverse_rope HCU inverse RoPE preflight output differ",
+    "kernels/mla_decode_rope_triton.py _refuse HCU inverse RoPE preflight output differ",
     "kernels/mla_native_plan_triton.py qualify_native_plan HCU FlashMLA plan preflight found an inc",
     "kernels/mla_native_plan_triton.py qualify_native_plan HCU FlashMLA plan preflight found differ",
     "kernels/mla_selectors_triton.py _latch 'triton fast launch fallback: ' + msg",
