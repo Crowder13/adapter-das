@@ -41,10 +41,13 @@ def _native_matches(provider, factory, metadata, device):
 def _plan_lanes(rows):
     """Lane counts for the plan kernels: one covering ROWS, one covering ROWS + 1.
 
-    Computed on the host on purpose: Triton 3.7 rejects calling
-    triton.next_power_of_2 inside a @triton.jit body (during cache-key
-    dependency walking and during ast_to_ttir where ROWS is a tl.constexpr
-    without .bit_length()), so the kernels take both widths as constexpr args.
+    Computed on the host on purpose: importing sglang v0.5.22/v0.5.23
+    (srt/utils/common.py) replaces triton.next_power_of_2 with a plain function,
+    and Triton 3.7 only calls constexpr_function wrappers inside a @triton.jit
+    body -- a kernel that called it there stopped compiling in every process
+    that had imported sglang (the K8s L1 lane, 86 cases). Stock Triton's wrapper
+    serves the host side in both cases; the kernels take both widths as
+    constexpr args.
     """
     return triton.next_power_of_2(rows), triton.next_power_of_2(rows + 1)
 
