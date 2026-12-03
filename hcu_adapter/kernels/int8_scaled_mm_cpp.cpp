@@ -47,9 +47,8 @@ struct State {
     std::array<hipblasLtMatrixLayout_t,4> layouts{};
     hipblasLtMatmulAlgo_t algo{};
     bool ready=false,rejected=false,tuned=false;
-    State(int m,int n,int k) {
+    State(hipblasLtHandle_t context,int m,int n,int k) : handle(context) {
       try {
-        check(hipblasLtCreate(&handle));
         check(hipblasLtMatmulDescCreate(&desc,HIPBLAS_COMPUTE_32I,HIP_R_32F));
         hipblasOperation_t ta=HIPBLAS_OP_T,tb=HIPBLAS_OP_N;
         check(hipblasLtMatmulDescSetAttribute(desc,HIPBLASLT_MATMUL_DESC_TRANSA,&ta,sizeof(ta)));
@@ -73,7 +72,6 @@ struct State {
         if(pref)hipblasLtMatmulPreferenceDestroy(pref);
         for(auto layout:layouts)if(layout)hipblasLtMatrixLayoutDestroy(layout);
         if(desc)hipblasLtMatmulDescDestroy(desc);
-        if(handle)hipblasLtDestroy(handle);
     }
     void scales(const void* sa,const void* sw) {
         check(hipblasLtMatmulDescSetAttribute(desc,HIPBLASLT_MATMUL_DESC_A_SCALE_POINTER,&sw,sizeof(sw)));
@@ -176,8 +174,21 @@ struct State {
 // thread and device avoids descriptor mutation across concurrent host calls.
 // Streams can share the host descriptor: matmul copies kernel parameters when
 // enqueued, and there is no shared device workspace or cached tensor pointer.
-using Key=std::tuple<int,int,int,int>;
-thread_local std::map<Key,std::unique_ptr<State>> cache;
+struct DevicePlans {
+    hipblasLtHandle_t handle=nullptr;
+    std::map<std::tuple<int,int,int>,std::unique_ptr<State>> shapes;
+
+    DevicePlans() {check(hipblasLtCreate(&handle));}
+    DevicePlans(const DevicePlans&)=delete;
+    DevicePlans& operator=(const DevicePlans&)=delete;
+    ~DevicePlans() {
+        shapes.clear();
+        hipblasLtDestroy(handle);
+    }
+};
+// A handle allocates device memory even for a zero-workspace algorithm.
+// Only descriptors and the chosen algorithm vary with the GEMM shape.
+thread_local std::map<int,DevicePlans> devices;
 }
 
 // 0=fallback without touching output; 1=executed; negative=execution failure.
@@ -187,11 +198,17 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
-        Key key{device,m,n,k};
+        auto plans=devices.find(device);
+        if(plans==devices.end()) {
+            if(!allow_tune)return 0;
+            plans=devices.try_emplace(device).first;
+        }
+        auto& cache=plans->second.shapes;
+        auto key=std::make_tuple(m,n,k);
         auto entry=cache.find(key);
         if(entry==cache.end()) {
             if(!allow_tune)return 0;
-            entry=cache.emplace(key,std::make_unique<State>(m,n,k)).first;
+            entry=cache.emplace(key,std::make_unique<State>(plans->second.handle,m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
@@ -209,7 +226,10 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
 
 extern "C" int hcu_int8_lt_name(int device,int m,int n,int k,char* output,size_t size) {
     try {
-        auto entry=cache.find(Key{device,m,n,k});
+        auto plans=devices.find(device);
+        if(plans==devices.end())return 0;
+        auto& cache=plans->second.shapes;
+        auto entry=cache.find(std::make_tuple(m,n,k));
         if(entry==cache.end() || !entry->second->ready)return 0;
         State& state=*entry->second;
         auto name=hipblaslt_ext::getSolutionNameFromAlgo(state.handle,state.algo);

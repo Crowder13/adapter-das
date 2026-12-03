@@ -50,6 +50,26 @@ def test_graph_replay_reads_changed_inputs(m,n,k):
         _independent(out,a,w,sa,sw)
 
 
+@torch.inference_mode()
+def test_different_shapes_on_concurrent_streams():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    inputs = [_inputs(71, 192, 256), _inputs(93, 128, 512)]
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for args, stream in zip(inputs, streams):
+        assert try_scaled_mm(*args) is not None
+        stream.wait_stream(torch.cuda.current_stream())
+    results = []
+    for _ in range(4):
+        for args, stream in zip(inputs, streams):
+            with torch.cuda.stream(stream):
+                results.append((try_scaled_mm(*args), args))
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    for out, args in results:
+        _independent(out, *args)
+
+
 @pytest.mark.parametrize('m,n,k',[(6,32768,1280),(1,129280,5120),(42,5120,8192)])
 @torch.inference_mode()
 def test_projection_and_lm_head_match_current_provider_exactly(m,n,k):
