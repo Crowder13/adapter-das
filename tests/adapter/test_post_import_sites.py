@@ -38,6 +38,11 @@ _STRIP_ENV = (
 _HEADER = """
     import importlib, os, sys, types
 
+    # An installed adapter's startup hook (.pth) runs even under -I and leaves
+    # its own copy pre-imported; every case below must exercise the repo tree.
+    for name in [m for m in sys.modules if m == "hcu_adapter" or m.startswith("hcu_adapter.")]:
+        del sys.modules[name]
+
     def forbidden(name, *args, **kwargs):
         raise AssertionError("import_module must not be the arming path: " + name)
 """
@@ -70,6 +75,10 @@ def _run(tmp_path, files, site, imports, checks, *, env=None, loaded_first=False
     code += textwrap.dedent(checks) + 'print("OK")\n'
     child_env = {k: v for k, v in os.environ.items()
                  if k not in _STRIP_ENV and not k.startswith("PYTHON")}
+    # These children install one site by hand; no host bridge is wanted. The
+    # gate exports HCU_ADAPTER_HOST=sglang for the whole kernels segment and
+    # every child inherited it, paying the full bridge install per process.
+    child_env["HCU_ADAPTER_HOST"] = "none"
     child_env.update(env or {})
     out = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", code],
                          capture_output=True, text=True, encoding="utf-8",
