@@ -112,13 +112,16 @@ class DenseMetadataBuilder(
 ):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     query_len_support = QueryLenSupport.UNIFORM
+    requires_block_table_width = True
 
     @staticmethod
     def determine_prefill_query_data_type(vllm_config, model_dtype):
         # Use the model dtype for the shared prefill implementation.
         return model_dtype
 
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+    def __init__(
+        self, kv_cache_spec, layer_names, vllm_config, device, *, block_table_width: int,
+    ):
         super().__init__(
             kv_cache_spec, layer_names, vllm_config, device, MLACommonMetadata
         )
@@ -132,15 +135,13 @@ class DenseMetadataBuilder(
                 scheduler.max_num_batched_tokens,
                 scheduler.max_num_seqs * self.reorder_batch_threshold,
             )
-            block_size = kv_cache_spec.block_size
             max_len = vllm_config.model_config.max_model_len
-            max_blocks = (max_len + block_size - 1) // block_size
             lengths = torch.full((max_rows,), max_len, dtype=torch.int32, device=device)
             tile, splits = get_mla_decoding_metadata_dense_fp8(
                 lengths, self.num_q_heads, 1
             )
             self.graph_buffers = (
-                torch.empty(max_rows * max_blocks, dtype=torch.int32, device=device),
+                torch.empty(max_rows * block_table_width, dtype=torch.int32, device=device),
                 lengths,
                 tile,
                 splits,

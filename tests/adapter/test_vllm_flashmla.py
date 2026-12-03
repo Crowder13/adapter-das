@@ -391,6 +391,61 @@ def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_length
     assert blocks.is_contiguous()
 
 
+@pytest.mark.parametrize('kv_block_size,manager_width,kernel_width', [(64, 66, 66), (256, 17, 68)])
+def test_dense_flashmla_full_graph_copies_core_block_table(
+    monkeypatch, kv_block_size, manager_width, kernel_width,
+):
+    import torch
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    def init_mla_base(builder, kv_cache_spec, layer_names, vllm_config, device, metadata_cls):
+        builder.compilation_config = vllm_config.compilation_config
+
+    def schedule(lengths, *_):
+        return lengths.new_zeros((1, 8)), lengths.new_zeros(lengths.numel() + 1)
+
+    monkeypatch.setattr(dense.MLACommonMetadataBuilder, '__init__', init_mla_base)
+    monkeypatch.setattr(dense, 'get_mla_decoding_metadata_dense_fp8', schedule)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=4097, get_num_attention_heads=lambda _: 16),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1, max_num_seqs=1),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+    )
+    group = AttentionGroup(
+        backend=dense.HcuDenseFlashMLABackend,
+        layer_names=['attn'],
+        kv_cache_spec=MLAAttentionSpec(
+            block_size=kv_block_size, num_kv_heads=1, head_size=576, dtype=torch.uint8,
+        ),
+        kv_cache_group_id=0,
+    )
+    group.create_metadata_builders(config, torch.device('cpu'), kernel_block_size=64)
+    builder = group.get_metadata_builder()
+    manager_table = torch.arange(manager_width, dtype=torch.int32).unsqueeze(0)
+    block_table = group.map_to_kernel_block_table(manager_table)
+    assert block_table.shape == (1, kernel_width)
+    seq_lens = torch.tensor([4097], dtype=torch.int32)
+    query_starts = torch.tensor([0, 1], dtype=torch.int32)
+
+    first = builder._build_decode(
+        block_table, seq_lens, 4097, query_starts, query_starts, 1, 1, None,
+    )
+    assert torch.equal(first.block_table, block_table)
+    assert first.block_table.data_ptr() != block_table.data_ptr()
+    manager_table.add_(1)
+    block_table = group.map_to_kernel_block_table(manager_table)
+    second = builder._build_decode(
+        block_table, seq_lens, 4097, query_starts, query_starts, 1, 1, None,
+    )
+    assert second.block_table.data_ptr() == first.block_table.data_ptr()
+    assert torch.equal(second.block_table, block_table)
+
+
 @pytest.fixture
 def make_dense_flashmla_impl(monkeypatch):
     from vllm.model_executor.layers.attention import mla_attention
