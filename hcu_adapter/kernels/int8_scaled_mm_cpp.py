@@ -90,7 +90,7 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.
 
     Shape families are bounded by the vendor tile domain, never by one batch
-    size or request length. Unseen capture shapes retain the original provider.
+    size or request length. Capture uses vendor plans warmed on that stream.
     Pass tune=True only during independent offline tuning; serving reads its
     cached solution or uses the current vendor default without benchmarking.
     """

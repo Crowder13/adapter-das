@@ -24,6 +24,18 @@ def _independent(actual,a,w,sa,sw):
     torch.testing.assert_close(actual.cpu(),expected.bfloat16(),rtol=0,atol=0)
 
 
+def _capture_scaled_mm(operation, *args):
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert operation(*args) is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = operation(*args)
+    assert output is not None
+    return graph, output
+
+
 @torch.inference_mode()
 def test_continuous_rows_and_odd_matrix_tails():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
@@ -41,13 +53,28 @@ def test_continuous_rows_and_odd_matrix_tails():
 def test_graph_replay_reads_changed_inputs(m,n,k):
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
     a,w,sa,sw=_inputs(m,n,k)
-    assert try_scaled_mm(a,w,sa,sw) is not None
-    graph=torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):out=try_scaled_mm(a,w,sa,sw)
+    graph,out=_capture_scaled_mm(try_scaled_mm,a,w,sa,sw)
     for _ in range(2):
         a.random_(-8,9);w.random_(-8,9);sa.mul_(.5);sw.mul_(2.)
         graph.replay()
         _independent(out,a,w,sa,sw)
+
+
+@torch.inference_mode()
+def test_capture_falls_back_when_shape_was_only_warmed_on_another_stream():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    args = _inputs(29, 160, 240)
+    assert try_scaled_mm(*args) is not None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output = try_scaled_mm(*args)
+        marker = args[0].clone()
+    assert output is None
+    graph.replay()
+    torch.testing.assert_close(marker, args[0])
 
 
 @torch.inference_mode()
@@ -57,8 +84,9 @@ def test_different_shapes_on_concurrent_streams():
     inputs = [_inputs(71, 192, 256), _inputs(93, 128, 512)]
     streams = [torch.cuda.Stream(), torch.cuda.Stream()]
     for args, stream in zip(inputs, streams):
-        assert try_scaled_mm(*args) is not None
         stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*args) is not None
     results = []
     for _ in range(4):
         for args, stream in zip(inputs, streams):
@@ -100,9 +128,7 @@ def test_former_legacy_failures_write_correct_results_and_replay(m, k):
     actual = try_scaled_mm(a, w, sa, sw)
     assert actual is not None
     _independent(actual[:, columns], a, w[columns], sa, sw[columns])
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        replayed = try_scaled_mm(a, w, sa, sw)
+    graph, replayed = _capture_scaled_mm(try_scaled_mm, a, w, sa, sw)
     a.random_(-8, 9)
     w.random_(-8, 9)
     sa.mul_(.5)
