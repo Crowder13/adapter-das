@@ -30,6 +30,14 @@ def test_tiny_models_are_separate_architectures():
         tiny_config("typo")
 
 
+def test_tiny_mamba_declares_the_norm_upstream_reads():
+    # sglang's Mamba2DecoderLayer reads config.rms_norm unconditionally and
+    # transformers' Mamba2Config carries no default for it, so a config that
+    # omits the field fails at model build (every dummy-mamba L1.6 run since
+    # #77). The dummy must declare what a real Mamba2 checkpoint declares.
+    assert tiny_config("mamba")["rms_norm"] is True
+
+
 def test_default_binding_manifest_is_anchored_to_repository(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = smoke.build_parser().parse_args(["--up-tree", str(tmp_path)])
