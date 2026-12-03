@@ -150,6 +150,15 @@ for d in "$UP_TREE/python" /sglang-v0521/python /root/sglang-v0521-src/python; d
     [ -d "$d" ] && export PYTHONPATH="$d:$PYTHONPATH"
 done
 echo "L1: using GPU $GPU"
+# Memory envelope of the container (2026-12-03): the K8s lane lost two xdist
+# workers to "node down: Not properly terminated" while four spawn-heavy
+# files (cpu_metadata_*, post_import*) each paid a full bridge install per
+# child. Nothing recorded the limit, so the OOM could only be inferred. Print
+# the cgroup bound and headroom once; the heartbeat does not poll it.
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    [ -r "$f" ] && echo "L1: memory limit $(cat "$f") ($f)" && break
+done
+grep -E '^(MemTotal|MemAvailable)' /proc/meminfo | tr '\n' ' ' | sed 's/^/L1: host /'; echo
 
 # Cold-container relief (bw47 forensics 2026-10-20): import surface varies
 # 5-10x across boxes (34s/proc adapter boot, 241s adapter collection on
