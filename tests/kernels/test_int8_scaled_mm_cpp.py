@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Vendor algorithm changes preserve integer math, tails, and graph input ownership."""
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -26,7 +29,11 @@ def _independent(actual,a,w,sa,sw):
 
 def _capture_scaled_mm(stream, a, w, sa, sw):
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
-    from vllm.model_executor.kernels.linear.scaled_mm.triton import triton_scaled_mm
+    # The adapter rebinds the linear module's alias. Warm the original kernel
+    # directly so fallback setup cannot admit streams to the vendor cache.
+    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
+        triton_scaled_mm,
+    )
 
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -36,6 +43,15 @@ def _capture_scaled_mm(stream, a, w, sa, sw):
         assert try_scaled_mm(a, w, sa, sw) is None
         output = triton_scaled_mm(a, w.t(), sa, sw, torch.bfloat16)
     return graph, output
+
+
+def _run_with_fresh_stream_cache(check):
+    subprocess.run(
+        [sys.executable, '-c',
+         'import runpy, sys; runpy.run_path(sys.argv[1])[sys.argv[2]]()',
+         __file__, check.__name__],
+        check=True, timeout=180,
+    )
 
 
 @torch.inference_mode()
@@ -52,7 +68,13 @@ def test_continuous_rows_and_odd_matrix_tails():
 
 @pytest.mark.parametrize('m,n,k',[(7,192,256),(65,1024,512),(129,3073,513),(513,257,131)])
 @torch.inference_mode()
-def test_graph_replay_reads_changed_inputs(m,n,k):
+def test_graph_replay_reads_changed_inputs(m,n,k,monkeypatch):
+    from vllm.model_executor.kernels.linear.scaled_mm import triton
+
+    def rebound_alias(*args, **kwargs):
+        pytest.fail('graph fallback must bypass the bridge alias')
+
+    monkeypatch.setattr(triton, 'triton_scaled_mm', rebound_alias)
     a,w,sa,sw=_inputs(m,n,k)
     graph,out=_capture_scaled_mm(torch.cuda.Stream(),a,w,sa,sw)
     for _ in range(2):
@@ -61,8 +83,12 @@ def test_graph_replay_reads_changed_inputs(m,n,k):
         _independent(out,a,w,sa,sw)
 
 
-@torch.inference_mode()
 def test_two_graphs_captured_on_one_stream_can_replay_on_two_streams():
+    _run_with_fresh_stream_cache(_check_concurrent_graph_replays)
+
+
+@torch.inference_mode()
+def _check_concurrent_graph_replays():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
 
     inputs = [_inputs(29, 160, 240), _inputs(43, 128, 256)]
@@ -85,8 +111,12 @@ def test_two_graphs_captured_on_one_stream_can_replay_on_two_streams():
         _independent(output, *args)
 
 
-@torch.inference_mode()
 def test_different_shapes_on_concurrent_streams():
+    _run_with_fresh_stream_cache(_check_concurrent_eager_streams)
+
+
+@torch.inference_mode()
+def _check_concurrent_eager_streams():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
 
     inputs = [_inputs(71, 192, 256), _inputs(93, 128, 512)]
@@ -106,28 +136,27 @@ def test_different_shapes_on_concurrent_streams():
         _independent(out, *args)
 
 
-@torch.inference_mode()
 def test_explicit_stream_cache_is_bounded_and_keeps_default_stream_available():
-    from concurrent.futures import ThreadPoolExecutor
+    _run_with_fresh_stream_cache(_check_stream_cache_bound)
+
+
+@torch.inference_mode()
+def _check_stream_cache_bound():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
 
     args = _inputs(29, 160, 240)
-    torch.cuda.current_stream().synchronize()
-
-    def exercise():
-        streams = [torch.cuda.Stream() for _ in range(6)]
-        for index, stream in enumerate(streams):
-            with torch.cuda.stream(stream):
-                output = try_scaled_mm(*args)
-                assert (output is not None) == (index < 4)
-            stream.synchronize()
-        with torch.cuda.stream(streams[0]):
-            assert try_scaled_mm(*args) is not None
-        streams[0].synchronize()
-        _independent(try_scaled_mm(*args), *args)
-
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        executor.submit(exercise).result()
+    caller_stream = torch.cuda.current_stream()
+    streams = [torch.cuda.Stream() for _ in range(6)]
+    for index, stream in enumerate(streams):
+        stream.wait_stream(caller_stream)
+        with torch.cuda.stream(stream):
+            output = try_scaled_mm(*args)
+            assert (output is not None) == (index < 4)
+        stream.synchronize()
+    with torch.cuda.stream(streams[0]):
+        assert try_scaled_mm(*args) is not None
+    streams[0].synchronize()
+    _independent(try_scaled_mm(*args), *args)
 
 
 @pytest.mark.parametrize('m,n,k',[(6,32768,1280),(1,129280,5120),(42,5120,8192)])
