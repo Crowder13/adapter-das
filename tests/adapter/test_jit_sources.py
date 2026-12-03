@@ -121,6 +121,29 @@ def test_diffusion_qknorm_rope_hip_portability_is_staged(tmp_path):
     assert any(relative_path in record["target"] for _, record in manifest["records"])
 
 
+def test_dsv4_q_rope_takes_the_order_triton_emits_on_hcu(tmp_path):
+    """kBatchedRopeOrder: the batched Triton kernel it replaces rounds both products."""
+    from hcu_adapter.features.jit import jit_dpskmeta
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative_path = "csrc/deepseek_v4/main_norm_rope.cuh"
+    needle, replacement = jit_dpskmeta._PATCHES["deepseek_v4/main_norm_rope.cuh"][-1]
+    assert needle.count("fmaf(") == 2 and "fmaf(" not in replacement
+    assert "#pragma clang fp contract(off)" in replacement
+    before = _snapshot(root)
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    compiler_input = (bundle / relative_path).read_text()
+    assert _snapshot(root) == before
+    assert needle not in compiler_input
+    assert compiler_input.count(replacement) == 1
+    assert any(
+        relative_path in record["target"] and record.get("detail") == needle
+        for _, record in manifest["records"]
+    )
+
+
 @pytest.fixture(params=["offline", "community-git"])
 def source(tmp_path, request):
     root = tmp_path / "community" / "jit"

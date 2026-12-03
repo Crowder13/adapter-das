@@ -220,6 +220,18 @@ TEXT_PATCH_ALLOWLIST = {
         "platform_detect",
         "        const float other = __shfl_xor_sync(0xFFFFFFFFu, data[i], mask, kWarpThreads);",
     ),
+    # deepseek_v4/main_norm_rope.cuh kBatchedRopeOrder: the gfx950 Triton
+    # contraction order (sine product rounded, one fma) is not what Triton emits
+    # on HCU (both products rounded, then add / sub); the fused Q RoPE store has
+    # to stay bitwise equal to the batched Triton kernel it replaces.
+    (
+        "platform_detect",
+        "  if constexpr (kBatchedRopeOrder) {\n"
+        "    rotated = {\n"
+        "        fmaf(x_real, freq_real, -__fmul_rn(x_imag, freq_imag)),\n"
+        "        fmaf(x_imag, freq_real, __fmul_rn(x_real, freq_imag)),\n"
+        "    };",
+    ),
     (
         "platform_detect",
         '  asm volatile("mov.u32 %0, %%laneid;" : "=r"(lane_id));',
