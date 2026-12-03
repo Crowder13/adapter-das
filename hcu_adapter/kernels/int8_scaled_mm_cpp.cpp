@@ -192,6 +192,16 @@ struct StreamPlans {
 };
 using StreamKey=std::tuple<int,bool,unsigned long long>;
 thread_local std::map<StreamKey,StreamPlans> streams;
+constexpr int max_explicit_streams=4;
+
+bool can_admit_explicit_stream(int device) {
+    int count=0;
+    for(auto plan=streams.lower_bound({device,true,0});
+        plan!=streams.end() && std::get<0>(plan->first)==device;++plan) {
+        if(++count==max_explicit_streams)return false;
+    }
+    return true;
+}
 
 StreamKey stream_key(int device,hipStream_t stream) {
     const bool explicit_stream=stream && stream!=hipStreamLegacy && stream!=hipStreamPerThread;
@@ -206,26 +216,29 @@ StreamKey stream_key(int device,hipStream_t stream) {
 extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         const void* sa,const void* sw,void* out,void* raw_stream,
         const char* cache_directory,int allow_tune) {
+    // A captured matmul retains its handle's synchronizer. Graph replay can
+    // run on a different stream, so capture must use the original provider.
+    if(!allow_tune)return 0;
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
         const auto stream_id=stream_key(device,stream);
         auto plans=streams.find(stream_id);
         if(plans==streams.end()) {
-            if(!allow_tune)return 0;
+            // Keep the default streams available even after exhausting the
+            // explicit-stream budget. Cached handles may still be in flight.
+            if(std::get<1>(stream_id) && !can_admit_explicit_stream(device))return 0;
             plans=streams.try_emplace(stream_id).first;
         }
         auto& cache=plans->second.shapes;
         auto key=std::make_tuple(m,n,k);
         auto entry=cache.find(key);
         if(entry==cache.end()) {
-            if(!allow_tune)return 0;
             entry=cache.emplace(key,std::make_unique<State>(plans->second.handle.value,m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
         if(!state.ready || (allow_tune==2 && !state.tuned)) {
-            if(!allow_tune)return 0;
             const std::string filename=cache_directory && *cache_directory ?
                 std::string(cache_directory)+"/"+std::to_string(m)+"_"+
                 std::to_string(n)+"_"+std::to_string(k)+".plan" : "";
