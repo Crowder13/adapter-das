@@ -392,22 +392,122 @@ def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_length
 
 
 @pytest.fixture
-def dense_e5m2_impl(monkeypatch):
+def make_dense_flashmla_impl(monkeypatch):
     from vllm.model_executor.layers.attention import mla_attention
-
-    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import DenseE5M2Impl
 
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(decode_context_parallel_size=1)
     )
     monkeypatch.setattr(mla_attention, 'get_current_vllm_config', lambda: config)
-    return DenseE5M2Impl(
-        num_heads=16, head_size=576, scale=0.125, num_kv_heads=1,
-        alibi_slopes=None, sliding_window=None, kv_cache_dtype='fp8_e5m2',
-        logits_soft_cap=None, attn_type='decoder', kv_sharing_target_layer_name=None,
-        q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128,
-        qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128, kv_b_proj=None,
+
+    def make(impl_cls, kv_cache_dtype):
+        return impl_cls(
+            num_heads=16, head_size=576, scale=0.125, num_kv_heads=1,
+            alibi_slopes=None, sliding_window=None, kv_cache_dtype=kv_cache_dtype,
+            logits_soft_cap=None, attn_type='decoder', kv_sharing_target_layer_name=None,
+            q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128,
+            qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128, kv_b_proj=None,
+        )
+
+    return make
+
+
+@pytest.fixture
+def dense_e5m2_impl(make_dense_flashmla_impl):
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import DenseE5M2Impl
+
+    return make_dense_flashmla_impl(DenseE5M2Impl, 'fp8_e5m2')
+
+
+@pytest.mark.parametrize(
+    'architecture,cache_dtype,use_sparse,registered',
+    [
+        ('gfx938', 'fp8_e4m3', False, True),
+        ('gfx936', 'fp8_e5m2', False, True),
+        ('gfx936', 'fp8_e4m3', False, False),
+        ('gfx938', 'fp8_e5m2', False, False),
+        ('gfx938', 'fp8_e4m3', True, False),
+    ],
+)
+def test_dense_flashmla_registration_is_arch_dtype_scoped(
+    monkeypatch, architecture, cache_dtype, use_sparse, registered,
+):
+    from vllm.platforms.rocm import RocmPlatform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    calls = []
+    monkeypatch.setattr(host, 'require_runtime_healthy', lambda: None)
+    monkeypatch.setattr(host, 'HcuPlatform', None, raising=False)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: SimpleNamespace(architecture=architecture))
+    monkeypatch.setattr(dense, 'register_backend', lambda dtype='fp8_e5m2': calls.append(dtype))
+    monkeypatch.setattr(RocmPlatform, 'get_attn_backend_cls', classmethod(lambda *args: 'stock'))
+    config = SimpleNamespace(use_mla=True, use_sparse=use_sparse, kv_cache_dtype=cache_dtype)
+
+    assert host._hcu_platform_class().get_attn_backend_cls(
+        AttentionBackendEnum.FLASHMLA, config,
+    ) == 'stock'
+    assert calls == ([cache_dtype] if registered else [])
+
+
+def test_dense_e4m3_flashmla_native_query_and_cache_contract(
+    monkeypatch, make_dense_flashmla_impl,
+):
+    import torch
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.v1.attention.backends import registry as vllm_registry
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    stock_gather = ops.gather_and_maybe_dequant_cache
+    stock_proj_dtype = mla_attention._get_kv_b_proj_input_dtype
+    monkeypatch.setattr(vllm_registry, '_ATTN_OVERRIDES', {})
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype', stock_proj_dtype)
+    monkeypatch.setattr(ops, 'gather_and_maybe_dequant_cache', stock_gather)
+    dense.register_backend('fp8_e4m3')
+
+    backend = vllm_registry.AttentionBackendEnum.FLASHMLA.get_class()
+    assert backend is dense.HcuDenseE4M3FlashMLABackend
+    assert backend.supported_kv_cache_dtypes == ['fp8_e4m3']
+    assert ops.gather_and_maybe_dequant_cache is stock_gather
+    assert mla_attention._get_kv_b_proj_input_dtype.__wrapped__ is stock_proj_dtype
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), 'fp8_e4m3')
+    assert impl.supports_quant_query_input
+    q = torch.zeros((2, 16, 576), dtype=torch.float8_e4m3fn)
+    cache = torch.zeros((1, 64, 576), dtype=torch.uint8)
+    layer = SimpleNamespace(_q_scale=torch.tensor(0.125), _k_scale=torch.tensor(0.5))
+    decode = SimpleNamespace(
+        block_table=torch.zeros((2, 1), dtype=torch.int32),
+        seq_lens=torch.tensor([28, 29], dtype=torch.int32),
+        tile_scheduler_metadata=object(), num_splits=object(),
     )
+    captured = {}
+
+    def native(**kwargs):
+        captured.update(kwargs)
+        return torch.zeros((2, 1, 16, 512)), torch.zeros((2, 16, 1))
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache_fp8', native)
+    out, lse = impl.forward_mqa(q, cache, SimpleNamespace(decode=decode), layer)
+    assert out.shape == (2, 16, 512) and lse.shape == (2, 16)
+    assert captured['q'].shape == (2, 1, 16, 576)
+    assert captured['q'].dtype == captured['k_cache'].dtype == torch.float8_e4m3fn
+    assert captured['k_cache'].data_ptr() == cache.data_ptr()
+    assert captured['cache_seqlens'] is decode.seq_lens
+    assert captured['causal'] is True
+    assert captured['descale_q'].shape == captured['descale_k'].shape == (1,)
+    assert captured['descale_q'].item() == 0.125
+    assert captured['descale_k'].item() == 0.5
+
+    writes = []
+    monkeypatch.setattr(ops, 'concat_and_cache_mla', lambda *a, **kw: writes.append(kw))
+    impl.do_kv_cache_update(
+        torch.empty(2, 512), torch.empty(2, 1, 64), cache, torch.arange(2),
+        'fp8_e4m3', layer._k_scale,
+    )
+    assert writes == [{'kv_cache_dtype': 'fp8_e4m3', 'scale': layer._k_scale, 'skip_scale': False}]
 
 
 def test_dense_e5m2_keeps_queries_unquantized(dense_e5m2_impl):

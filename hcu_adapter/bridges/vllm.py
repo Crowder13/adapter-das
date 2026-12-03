@@ -552,12 +552,13 @@ def _hcu_platform_class() -> type:
                 selected_backend == AttentionBackendEnum.FLASHMLA
                 and uses_mla
                 and not uses_sparse
-                and attn_selector_config.kv_cache_dtype == "fp8_e5m2"
-                and detect_hcu().architecture == "gfx936"
+                and (
+                    detect_hcu().architecture, attn_selector_config.kv_cache_dtype,
+                ) in {("gfx936", "fp8_e5m2"), ("gfx938", "fp8_e4m3")}
             ):
                 from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
 
-                register_backend()
+                register_backend(attn_selector_config.kv_cache_dtype)
             if selected_backend == AttentionBackendEnum.FLASHMLA_SPARSE:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 

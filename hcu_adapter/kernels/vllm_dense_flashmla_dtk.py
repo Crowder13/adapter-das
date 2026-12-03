@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""DTK dense E5M2 FlashMLA for the vLLM 0.33 ROCm backend registry."""
+"""DTK dense FP8 FlashMLA for the vLLM ROCm backend registry."""
 
 from dataclasses import dataclass
 from functools import wraps
@@ -8,6 +8,7 @@ from functools import wraps
 import torch
 
 from flash_mla.flash_mla_interface import (
+    flash_mla_with_kvcache_fp8,
     flash_mla_with_kvcache_quantization,
     get_mla_decoding_metadata_dense_fp8,
 )
@@ -26,25 +27,28 @@ from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
     store_dense_e5m2,
 )
 
-BACKEND = (
-    'hcu_adapter.kernels.vllm_dense_flashmla_dtk.HcuDenseFlashMLABackend'
-)
+BACKENDS = {
+    'fp8_e5m2': f'{__name__}.HcuDenseFlashMLABackend',
+    'fp8_e4m3': f'{__name__}.HcuDenseE4M3FlashMLABackend',
+}
 
 
-def register_backend():
+def register_backend(kv_cache_dtype='fp8_e5m2'):
     from vllm import _custom_ops
     from vllm.model_executor.layers.attention import mla_attention
     from vllm.v1.attention.backends import registry
 
     backend = registry.AttentionBackendEnum.FLASHMLA
+    path = BACKENDS[kv_cache_dtype]
     if backend.is_overridden():
-        if backend.get_path() != BACKEND:
+        if backend.get_path() != path:
             raise RuntimeError('FLASHMLA already has a different backend owner')
         return
-    registry.register_backend(backend, BACKEND)
-    _custom_ops.gather_and_maybe_dequant_cache = wrap_dense_prefix_gather(
-        _custom_ops.gather_and_maybe_dequant_cache
-    )
+    registry.register_backend(backend, path)
+    if kv_cache_dtype == 'fp8_e5m2':
+        _custom_ops.gather_and_maybe_dequant_cache = wrap_dense_prefix_gather(
+            _custom_ops.gather_and_maybe_dequant_cache
+        )
     mla_attention._get_kv_b_proj_input_dtype = wrap_w8a8_prefill_proj_dtype(
         mla_attention._get_kv_b_proj_input_dtype
     )
@@ -111,7 +115,7 @@ class DenseMetadataBuilder(
 
     @staticmethod
     def determine_prefill_query_data_type(vllm_config, model_dtype):
-        # The ROCm FP8 prefill path assumes the platform's E4M3 format.
+        # Use the model dtype for the shared prefill implementation.
         return model_dtype
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
@@ -215,6 +219,32 @@ class DenseE5M2Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
         return output.squeeze(1), lse.squeeze(-1)
 
 
+class DenseE4M3Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
+    supports_dcp = False
+    supports_pcp = False
+    can_return_lse_for_decode = True
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        decode = attn_metadata.decode
+        assert decode is not None
+        assert isinstance(q, torch.Tensor) and q.dtype == torch.float8_e4m3fn
+        cache = kv_c_and_k_pe_cache.view(torch.float8_e4m3fn).unsqueeze(-2)
+        output, lse = flash_mla_with_kvcache_fp8(
+            q=q.unsqueeze(1).contiguous(),
+            k_cache=cache,
+            block_table=decode.block_table,
+            cache_seqlens=decode.seq_lens,
+            head_dim_v=self.kv_lora_rank,
+            tile_scheduler_metadata=decode.tile_scheduler_metadata,
+            num_splits=decode.num_splits,
+            softmax_scale=self.scale,
+            causal=True,
+            descale_q=layer._q_scale.reshape(1),
+            descale_k=layer._k_scale.reshape(1),
+        )
+        return output.squeeze(1), lse.squeeze(-1)
+
+
 class HcuDenseFlashMLABackend(FlashMLABackend):
     supported_dtypes = [torch.bfloat16]
     supported_kv_cache_dtypes = ['fp8_e5m2']
@@ -237,3 +267,11 @@ class HcuDenseFlashMLABackend(FlashMLABackend):
         use_sparse, use_mm_prefix, device_capability,
     ):
         return None
+
+
+class HcuDenseE4M3FlashMLABackend(HcuDenseFlashMLABackend):
+    supported_kv_cache_dtypes = ['fp8_e4m3']
+
+    @staticmethod
+    def get_impl_cls():
+        return DenseE4M3Impl
