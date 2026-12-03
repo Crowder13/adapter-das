@@ -391,7 +391,8 @@ def test_dense_e5m2_flattens_mtp_as_single_query_rows(query_len, expected_length
     assert blocks.is_contiguous()
 
 
-def test_dense_e5m2_keeps_queries_unquantized(monkeypatch):
+@pytest.fixture
+def dense_e5m2_impl(monkeypatch):
     from vllm.model_executor.layers.attention import mla_attention
 
     from hcu_adapter.kernels.vllm_dense_flashmla_dtk import DenseE5M2Impl
@@ -400,17 +401,21 @@ def test_dense_e5m2_keeps_queries_unquantized(monkeypatch):
         parallel_config=SimpleNamespace(decode_context_parallel_size=1)
     )
     monkeypatch.setattr(mla_attention, 'get_current_vllm_config', lambda: config)
-    impl = DenseE5M2Impl(
+    return DenseE5M2Impl(
         num_heads=16, head_size=576, scale=0.125, num_kv_heads=1,
         alibi_slopes=None, sliding_window=None, kv_cache_dtype='fp8_e5m2',
         logits_soft_cap=None, attn_type='decoder', kv_sharing_target_layer_name=None,
         q_lora_rank=1536, kv_lora_rank=512, qk_nope_head_dim=128,
         qk_rope_head_dim=64, qk_head_dim=192, v_head_dim=128, kv_b_proj=None,
     )
-    assert impl.supports_quant_query_input is False
 
 
-def test_dense_e5m2_cache_graph_updates_and_reads_prefix():
+def test_dense_e5m2_keeps_queries_unquantized(dense_e5m2_impl):
+    assert dense_e5m2_impl.supports_quant_query_input is False
+
+
+@pytest.fixture
+def gfx936_device():
     import torch
 
     if not torch.cuda.is_available() or not torch.version.hip:
@@ -418,6 +423,54 @@ def test_dense_e5m2_cache_graph_updates_and_reads_prefix():
     device = torch.device('cuda')
     if not torch.cuda.get_device_properties(device).gcnArchName.startswith('gfx936'):
         pytest.skip('covers the gfx936 FlashMLA backend')
+    return device
+
+
+def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):
+    import torch
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import (
+        expand_decode_rows,
+        get_mla_decoding_metadata_dense_fp8,
+    )
+
+    device = gfx936_device
+    impl = dense_e5m2_impl
+    torch.manual_seed(37)
+    table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+    lengths = torch.tensor([68], dtype=torch.int32, device=device)
+    blocks, lengths = expand_decode_rows(table, lengths, 4)
+    tile, splits = get_mla_decoding_metadata_dense_fp8(lengths, 16, 1)
+    metadata = SimpleNamespace(decode=SimpleNamespace(
+        block_table=blocks, seq_lens=lengths, tile_scheduler_metadata=tile,
+        num_splits=splits,
+    ))
+    cache = (torch.randn((2, 64, 576), device=device) * 0.2).to(torch.float8_e5m2)
+    layer = SimpleNamespace(_k_scale=torch.ones(1, device=device))
+    query = torch.randn((4, 16, 576), device=device, dtype=torch.bfloat16) * 0.2
+    query_parts = query.split((512, 64), dim=-1)
+    out, lse = impl.forward_mqa(query_parts, cache, metadata, layer)
+
+    kv = cache.float().view(-1, 576)
+    reference = []
+    for q, length in zip(query, lengths.tolist(), strict=True):
+        logits = (q.float() @ kv[:length].T) * impl.scale
+        reference.append(logits.softmax(dim=-1) @ kv[:length, :512])
+    torch.testing.assert_close(out, torch.stack(reference).to(out.dtype), rtol=0.04, atol=0.001)
+
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_graph, lse_graph = impl.forward_mqa(query_parts, cache, metadata, layer)
+    graph.replay()
+    torch.testing.assert_close(out_graph, out, rtol=0, atol=0)
+    torch.testing.assert_close(lse_graph, lse, rtol=0, atol=0)
+
+
+def test_dense_e5m2_cache_graph_updates_and_reads_prefix(gfx936_device):
+    import torch
+
+    device = gfx936_device
 
     from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
         gather_dense_e5m2,
