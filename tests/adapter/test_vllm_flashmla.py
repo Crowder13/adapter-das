@@ -467,6 +467,70 @@ def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_i
     torch.testing.assert_close(lse_graph, lse, rtol=0, atol=0)
 
 
+def test_dense_e5m2_prefix_runs_w8a8_projection(gfx936_device, dense_e5m2_impl, monkeypatch):
+    import torch
+    from compressed_tensors.quantization import QuantizationStrategy
+    from vllm import _custom_ops
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_int8 import (
+        CompressedTensorsW8A8Int8,
+    )
+
+    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import (
+        wrap_dense_prefix_gather,
+        wrap_w8a8_prefill_proj_dtype,
+    )
+
+    device = gfx936_device
+    impl = dense_e5m2_impl
+    proj = torch.nn.Module()
+    proj.params_dtype = torch.bfloat16
+    proj.scheme = CompressedTensorsW8A8Int8(QuantizationStrategy.CHANNEL, False, True)
+    monkeypatch.setattr(parameter, 'get_tensor_model_parallel_rank', lambda: 0)
+    monkeypatch.setattr(parameter, 'get_tensor_model_parallel_world_size', lambda: 1)
+    with torch.device(device):
+        proj.scheme.create_weights(proj, [16 * 256], 512, proj.params_dtype, lambda *_: None)
+    with torch.no_grad():
+        proj.weight.random_(-8, 8)
+        proj.weight_scale.fill_(0.01)
+    proj.scheme.process_weights_after_loading(proj)
+    proj.forward = lambda x: (proj.scheme.apply_weights(proj, x, None), None)
+    impl.kv_b_proj = proj
+
+    dtype_hook = wrap_w8a8_prefill_proj_dtype(mla_attention._get_kv_b_proj_input_dtype)
+    assert dtype_hook(SimpleNamespace(weight=proj.weight), False) == torch.int8
+    monkeypatch.setattr(mla_attention, '_get_kv_b_proj_input_dtype', dtype_hook)
+    monkeypatch.setattr(
+        _custom_ops, 'gather_and_maybe_dequant_cache',
+        wrap_dense_prefix_gather(_custom_ops.gather_and_maybe_dequant_cache),
+    )
+    q = torch.zeros((1, 16, 192), dtype=torch.bfloat16, device=device)
+    cache = torch.randn((2, 64, 576), device=device).to(torch.float8_e5m2)
+    scale = torch.ones(1, device=device)
+    chunk = SimpleNamespace(
+        num_context_tokens=2, request_slice=slice(0, 1), token_slice=slice(0, 1),
+        cu_seq_lens=torch.tensor([0, 2], dtype=torch.int32, device=device),
+        token_to_seq=torch.zeros(2, dtype=torch.int32, device=device),
+        starts=torch.tensor([63], dtype=torch.int32, device=device),
+    )
+    prefill = SimpleNamespace(
+        q_data_type=q.dtype,
+        block_table=torch.tensor([[0, 1]], dtype=torch.int32, device=device),
+        chunked_context=SimpleNamespace(
+            chunks=[chunk], empty_token_slices=[],
+            workspace=torch.empty((2, 576), dtype=q.dtype, device=device),
+        ),
+        prefill_backend=SimpleNamespace(
+            run_prefill_context_chunk=lambda **kwargs: (kwargs['v'], None),
+        ),
+    )
+    actual, _ = impl._compute_prefill_context(q, cache, SimpleNamespace(prefill=prefill), scale)
+    activation = torch.stack((cache[0, 63].float(), cache[1, 0].float()))[:, :512]
+    expected = proj(activation.to(q.dtype))[0].view(2, 16, 256)[..., 128:]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_dense_e5m2_cache_graph_updates_and_reads_prefix(gfx936_device):
     import torch
 
