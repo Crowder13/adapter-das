@@ -424,6 +424,9 @@ and explicit candidate export separately.
 
 ### vLLM community DFly Core compatibility
 
+See [vLLM 0.33 model paths](references/vllm033-model-paths.md) for the
+GLM and DeepSeek Flash attention boundaries and the paired HY4 HiSparse route.
+
 For HY4 Flash DFly, pin and inspect the Core from PR #68296. Stock v0.33
 without DFly registration is not made compatible by a model import or by the
 non-MX paged-MQA bridge. The mHC delayed-pre bridge accepts only its inspected
@@ -439,7 +442,9 @@ USE_ROCM, so refuse partial registration/schema drift rather than fake capabilit
 Metadata uses no hardware subgroup collectives; software copy groups are not
 warp32 assertions. Resolve mapped pinned-host aliases and preserve async lifetime.
 Carry #69057 valid-front packing for counts+attention on both resident-only and
-swap paths without migrating the newer owner ABI. DFly and Graph stay unqualified.
+swap paths without migrating the newer owner ABI. The target-only provider
+checks cover its resident and swap paths. Use the paired HY4 profile for
+DFly, host transfer and Graph qualification.
 
 
 For sparse FlashMLA provider drift, compare the vendor wrapper's actual sparse
