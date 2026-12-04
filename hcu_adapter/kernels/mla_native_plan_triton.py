@@ -38,9 +38,24 @@ def _native_matches(provider, factory, metadata, device):
             or supports_operator_contract(extension, 'sparse_decode_plan_h64'))
 
 
+def _plan_lanes(rows):
+    """Lane counts for the plan kernels: one covering ROWS, one covering ROWS + 1.
+
+    Computed on the host on purpose: importing sglang v0.5.22/v0.5.23
+    (srt/utils/common.py) replaces triton.next_power_of_2 with a plain function,
+    and Triton 3.7 only calls constexpr_function wrappers inside a @triton.jit
+    body -- a kernel that called it there stopped compiling in every process
+    that had imported sglang (the K8s L1 lane, 86 cases). Stock Triton's wrapper
+    serves the host side in both cases; the kernels take both widths as
+    constexpr args.
+    """
+    return triton.next_power_of_2(rows), triton.next_power_of_2(rows + 1)
+
+
 if triton is not None:
     @triton.jit
-    def _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per, ROWS: tl.constexpr):
+    def _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per,
+                             ROWS: tl.constexpr, SPLIT_LANES: tl.constexpr):
         chunks = tl.where(one_per, 1, smallest // capacity)
         chunk_size = tl.where(one_per, smallest, capacity)
         uniform_index = tl.arange(0, 512)
@@ -60,12 +75,13 @@ if triton is not None:
         uniform_value = tl.where(uniform_field == 4, uniform_split_idx, uniform_value)
         uniform_value = tl.where((uniform_field == 5) | (uniform_field == 6), uniform_split_flag, uniform_value)
         tl.store(Plan + uniform_index, uniform_value)
-        uniform_row_index = tl.arange(0, triton.next_power_of_2(ROWS + 1))
+        uniform_row_index = tl.arange(0, SPLIT_LANES)
         tl.store(Splits + uniform_row_index, uniform_row_index * chunks, uniform_row_index <= ROWS)
 
 
     @triton.jit
-    def _uniform_native_plan(Plan, Splits, smallest, capacity, ROWS: tl.constexpr):
+    def _uniform_native_plan(Plan, Splits, smallest, capacity,
+                             ROWS: tl.constexpr, SPLIT_LANES: tl.constexpr):
         # In work coordinates a row occupies blocks + the native five-unit
         # overhead. A part advances capacity units; landing inside a row's
         # overhead rounds forward to the next row. Uniform rows therefore
@@ -107,7 +123,7 @@ if triton is not None:
         uniform_value = tl.where(uniform_field == 5, tl.gather(starts_split.to(tl.int32), uniform_part, 0), uniform_value)
         uniform_value = tl.where(uniform_field == 6, tl.gather(ends_split.to(tl.int32), uniform_part, 0), uniform_value)
         tl.store(Plan + uniform_index, uniform_value)
-        uniform_row_index = tl.arange(0, triton.next_power_of_2(ROWS + 1))
+        uniform_row_index = tl.arange(0, SPLIT_LANES)
         before_row = tl.maximum(uniform_row_index * stride - 1, 0)
         prior_parts = (before_row // cycle_work) * period + tl.minimum(
             period - 1, (before_row % cycle_work) // capacity)
@@ -117,8 +133,9 @@ if triton is not None:
 
     @triton.jit
     def _fresh_native_plan(Main, Extra, Plan, Splits,
-                           ROWS: tl.constexpr, HAS_EXTRA: tl.constexpr):
-        lane = tl.arange(0, triton.next_power_of_2(ROWS))
+                           ROWS: tl.constexpr, HAS_EXTRA: tl.constexpr,
+                           LANES: tl.constexpr, SPLIT_LANES: tl.constexpr):
+        lane = tl.arange(0, LANES)
         main = tl.load(Main + lane, lane < ROWS, other=0)
         blocks = tl.cdiv(tl.maximum(main, 1), 64)
         if HAS_EXTRA:
@@ -135,9 +152,9 @@ if triton is not None:
             whole_chunks = (capacity < smallest) & (smallest % capacity == 0)
             chunks = tl.where(one_per, 1, smallest // capacity)
             if (one_per | whole_chunks) & (ROWS * chunks <= 64):
-                _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per, ROWS)
+                _simple_uniform_plan(Plan, Splits, smallest, capacity, one_per, ROWS, SPLIT_LANES)
             else:
-                _uniform_native_plan(Plan, Splits, smallest, capacity, ROWS)
+                _uniform_native_plan(Plan, Splits, smallest, capacity, ROWS, SPLIT_LANES)
         else:
             # Prefix work coordinates let each part find every completed row
             # with parallel reductions, rather than a serial loop over rows.
@@ -241,7 +258,8 @@ def qualify_native_plan(device):
                     expected, _ = native.flash_mla_with_kvcache(tile_scheduler_metadata=oracle, **args)
                     plan = torch.empty((64, 8), device=device, dtype=torch.int32)
                     splits = torch.empty((rows + 1,), device=device, dtype=torch.int32)
-                    _fresh_native_plan[(1,)](main, extra, plan, splits, rows, extra is not None, num_warps=1)
+                    _fresh_native_plan[(1,)](main, extra, plan, splits, rows, extra is not None,
+                                              *_plan_lanes(rows), num_warps=1)
                     op, osplits = oracle.tile_scheduler_metadata, oracle.num_splits
                     if (not isinstance(op, torch.Tensor) or not isinstance(osplits, torch.Tensor)
                             or op.shape != plan.shape or op.dtype != plan.dtype
@@ -291,6 +309,7 @@ def prepare_native_plan(main, extra, native_heads, main_width, extra_width, prov
         return metadata
     plan = torch.empty((64, 8), device=main.device, dtype=torch.int32)
     splits = torch.empty((main.numel() + 1,), device=main.device, dtype=torch.int32)
-    _fresh_native_plan[(1,)](main, extra, plan, splits, main.numel(), extra is not None, num_warps=1)
+    _fresh_native_plan[(1,)](main, extra, plan, splits, main.numel(), extra is not None,
+                             *_plan_lanes(main.numel()), num_warps=1)
     metadata.tile_scheduler_metadata, metadata.num_splits = plan, splits
     return metadata
