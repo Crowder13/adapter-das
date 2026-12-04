@@ -492,7 +492,12 @@ jobs:
     needs: [image, build, l0, l1, vllm-lane]
     runs-on: ubuntu-latest
     permissions:
+      # PR labels are removed through the issues endpoint, but GITHUB_TOKEN is
+      # only allowed to do that on a pull request with pull-requests: write
+      # (with issues: write alone every DELETE since #226 was refused: the
+      # label stayed and the job went red; aiter-das declares both and gets 200).
       issues: write
+      pull-requests: write
     steps:
       - name: Remove CI label
         env:
@@ -505,6 +510,7 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H 'Accept: application/vnd.github+json' \
             "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/labels/${LABEL}")
+          echo "DELETE label '${LABEL}' from ${REPO}#${PR_NUMBER}: HTTP ${status}"
           [[ "${status}" == 200 || "${status}" == 404 ]]
 
   vllm-lane:

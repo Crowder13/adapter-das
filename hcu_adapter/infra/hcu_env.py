@@ -169,7 +169,7 @@ REGISTRY = {
     "HCU_VLLM_MHC_MEGA": {
         "env": "HCU_VLLM_MHC_MEGA", "default": "1",
         "hosts": ("vllm",),
-        "about": "Shifted mega_mhc seam defaults on for the validated gfx938 vLLM and DeepGEMM builds in AITER mode. 0 disables it at startup.",
+        "about": "Shifted mega_mhc defaults on for eligible gfx938 vLLM deployments with a compatible DeepGEMM interface in AITER mode. 0 disables it at startup.",
     },
     "HCU_DSV41_W4A8_MOE_EXPECTED_M": {
         "env": "HCU_DSV41_W4A8_MOE_EXPECTED_M", "default": "1",
