@@ -64,7 +64,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 | `HCU_VLLM_SPARSE_INDEXER_IMPL` | stock | —（candidate，默认不注册） | vLLM 0.33/gfx936 C4 indexer：native 经公开 OOT 调用官方 logits/top-k；query/weights 同步打包，长度取官方 host metadata，无 GPU 长度读回。正式配置为 `ops.vllm_sparse_indexer: native`；快关 `HCU_DISABLE_OPS=vllm_sparse_indexer` 优先。启动后改变策略须新进程；模型/安装态门禁未闭环，见 [C4 接缝](frameworks/vllm033-sparse-indexer.md)。 |
 | `HCU_VLLM_MHC_IMPL` | aiter | —（candidate，默认注册） | vLLM 0.33/gfx936、gfx938 的 mHC 档位：默认 `aiter`（公开 OOT 接管 pre/delayed/fused/post），`torch` 为官方 Torch 等价实现，`stock` 为显式 opt-out。启动期选择；改变已注册策略须新进程。`HCU_DISABLE_OPS=vllm_mhc` 优先于默认值、强制回原始官方路径。默认 `aiter` 会注册 4 个 OOT；同进程若已被插件接管，互斥检查直接报错而非静默降级。gfx938 已完成 W4A8 eager 算子对拍与 HumanEval 164；Graph 和其他模型/形状仍待独立验收。 |
 | `HCU_VLLM_MHC_DELAYED_FUSION` | 0 | vLLM 0.33 AITER delayed Pre，hc4/hidden5120/1–64 行 | `1` 在准入时融合 gate 与 collapse。启动期解析，变更须重启。 |
-| `HCU_VLLM_MHC_MEGA` | 1 | AITER 模式、gfx938，且通过 vLLM 与 DeepGEMM 版本及 ABI 准入 | 启用 shifted Mega mHC。`0` 在启动期关闭，保留已有 AITER 路径。 |
+| `HCU_VLLM_MHC_MEGA` | 1 | AITER 模式、gfx938，且通过 vLLM 版本和 DeepGEMM 接口校验 | 在符合条件的部署上启用 shifted Mega mHC。`0` 在启动期关闭此优化。 |
 | `HCU_DSV41_W4A8_MOE_EXPECTED_M` | 1 | 通过 V4.1 W4A8 masked expert 准入 | 使用小批量 `expected_m` 调度提示。`0` 在启动期关闭提示。 |
 | `HCU_TRITON_FUSED_SELECTORS` | 1 | vLLM MLA sparse Decode，受融合预算限制 | 在准入形状上融合过滤、升序排序和 padded ids/counts 写回。超预算走三步 Triton。`0` 使用原 selector。 |
 | `HCU_TRITON_FAST_LAUNCH` | 0 | 已启用的 MLA Triton selector 路径 | `1` 允许可选的 CompiledKernel launch replay。默认使用 Triton 通用 JIT 派发。 |
