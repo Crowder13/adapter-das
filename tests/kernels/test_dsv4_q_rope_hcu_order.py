@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The fused DSV4 Q RoPE store is bitwise the batched Triton RoPE it replaces.
+"""The fused DSV4 Q RoPE store is bitwise the Triton RoPE it replaces.
 
 Upstream holds that contract with rtol = atol = 0
 (test/registered/kernels/ops/attention/test_dsv4_q_rope_store.py) and orders the
 HIP kernel like the gfx950 Triton contraction: sine product rounded, then one fma
-with the cosine. Triton on HCU rounds both products and adds afterwards, so
-jit_dpskmeta stages the uncontracted order for this target. These are the
-upstream shapes on which the fma order showed on the validation host: about 2 in
-100000 of the rope elements, one bf16 ULP apart.
+with the cosine. Whether Triton contracts ``x * cos -/+ x * sin`` at all is a
+codegen decision that moved between DTK Triton builds (11-25: no contraction;
+12-03: ``v_pk_fma_f32`` in the flat kernel), so both sides are pinned to the
+rounded-products order: jit_dpskmeta stages it for the HIP kernel and
+dsv4_rope_fp_fusion launches the Triton kernels with fp fusion off. Both Triton
+paths are references here: with the batched flag on (3D input takes the flat
+kernel) and off (per-token kernel) -- under the CUDA seam ``is_hip()`` reads
+False, so upstream's own test runs the flag-off path. These are the upstream
+shapes on which the two orders showed: about 2 in 100000 of the rope elements,
+one bf16 ULP apart.
 """
 import sys
 
@@ -44,10 +50,11 @@ def _freqs():
 
 @pytest.mark.parametrize('rows,heads', [(4095, 16), (4095, 32), (65536, 16)])
 @pytest.mark.parametrize('position_dtype', [torch.int32, torch.int64])
-def test_fused_store_is_bitwise_the_batched_triton_rope(rows, heads, position_dtype):
+@pytest.mark.parametrize('batched', [True, False], ids=['flat', 'contig'])
+def test_fused_store_is_bitwise_the_triton_rope(rows, heads, position_dtype, batched):
     rope, fused_q_norm_rope, fused_rope_inplace = _entries()
     previous = rope._USE_BATCHED_ROPE
-    rope.set_batched_rope(True)
+    rope.set_batched_rope(batched)
     try:
         # the upstream test's seed and shapes
         torch.manual_seed(911)
@@ -67,10 +74,11 @@ def test_fused_store_is_bitwise_the_batched_triton_rope(rows, heads, position_dt
 
 
 @pytest.mark.parametrize('rows', [6, 4097])
-def test_fused_store_matches_the_batched_triton_rope_under_graph_replay(rows):
+@pytest.mark.parametrize('batched', [True, False], ids=['flat', 'contig'])
+def test_fused_store_matches_the_triton_rope_under_graph_replay(rows, batched):
     rope, fused_q_norm_rope, fused_rope_inplace = _entries()
     previous = rope._USE_BATCHED_ROPE
-    rope.set_batched_rope(True)
+    rope.set_batched_rope(batched)
     try:
         q = torch.randn(rows, 16, 512, device='cuda', dtype=torch.bfloat16)
         output = torch.zeros(rows, 64, 512, device='cuda', dtype=q.dtype)[:, :16]
