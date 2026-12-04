@@ -251,6 +251,24 @@ spawn/fork 和四质量维度须留证，CPU lifecycle 不能作为模型/设备
 多个内置 owner 组合时，宿主健康边界须逐个检查；同名函数导入必须独立绑定，
 避免后一次覆盖前一次。回归同时覆盖各 owner 失败和全健康路径。
 
+### vLLM 0.33 dense FLASHMLA 的 KV dtype
+
+Adapter 通过 Core 的 backend registry 为显式 `--attention-backend FLASHMLA`
+接入 DTK dense decode。gfx936 上，BF16 模型省略 `--kv-cache-dtype` 时采用
+`auto` 和 BF16 KV，也接受显式 `bfloat16`。BF16 使用 Core 的 cache 写入和
+prefill，并把 MTP 的同一请求保留为一行，以原生 causal decode 校验多个 token。
+见 [BF16 接入](https://github.com/HYGON-AI/adapter-das/pull/284)。
+
+gfx936 上用 `--kv-cache-dtype fp8_e5m2` 显式选择 E5M2 KV。decode query 仍是
+BF16，Adapter 负责 E5M2 的写入、prefix gather 和 MTP 展开的逐 token 因果长度。
+FULL Graph 的持久 block table 按 Core 传入的对齐宽度分配，包含 manager block
+到 kernel block 的展开。gfx938 的 `fp8_e4m3` 是独立的准入和验证路径。
+见 [FP8 接入](https://github.com/HYGON-AI/adapter-das/pull/273)。
+
+设备验收覆盖真实 KV 写入和跨页 prefix gather、普通 decode、MTP decode，以及
+更换 Q、页表和长度后的 Graph replay。整模型验收固定 checkpoint、并行方式和
+HumanEval 协议，逐项记录 BF16 与 E5M2 的分数、MTP 接受率和实际 KV dtype。
+
 共享机制在**调用时**也必须 framework-free，不能用惰性 `from vllm import
 envs` 隐藏宿主决策。模型 lifecycle 的声明/上下文/同步留在 `model_load`；
 vLLM worker/executor/env-cache 覆盖查询归 `bridges.vllm_model_load`，薄 Worker
