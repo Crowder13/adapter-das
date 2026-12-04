@@ -88,7 +88,7 @@ def _check(args, metadata, actual=None):
 @torch.inference_mode()
 def test_dynamic_plan_matches_native(rows, has_extra, pattern, packed_caches):
     from flash_mla import flash_mla_interface as native
-    from hcu_adapter.kernels.mla_native_plan_triton import _fresh_native_plan
+    from hcu_adapter.kernels.mla_native_plan_triton import _fresh_native_plan, _plan_lanes
 
     args = _arguments(rows, has_extra, packed_caches)
     _counts(args, pattern)
@@ -97,7 +97,7 @@ def test_dynamic_plan_matches_native(rows, has_extra, pattern, packed_caches):
     metadata.num_splits = torch.full((rows + 1,), -777, device='cuda', dtype=torch.int32)
     _fresh_native_plan[(1,)](args['topk_length'], args['extra_topk_length'],
                            metadata.tile_scheduler_metadata, metadata.num_splits,
-                           rows, has_extra, num_warps=1)
+                           rows, has_extra, *_plan_lanes(rows), num_warps=1)
     _check(args, metadata)
 
 
@@ -168,7 +168,7 @@ def _sequential_schedule(blocks):
 @pytest.mark.parametrize('rows', [1, 7, 48, 64, 65, 72, 129, 257, 513, 1025, 2049])
 @torch.inference_mode()
 def test_all_uniform_block_counts_and_mixed_rows(rows):
-    from hcu_adapter.kernels.mla_native_plan_triton import _fresh_native_plan
+    from hcu_adapter.kernels.mla_native_plan_triton import _fresh_native_plan, _plan_lanes
 
     rng = random.Random(rows)
     workloads = [[b] * rows for b in range(1, 65)]
@@ -178,7 +178,7 @@ def test_all_uniform_block_counts_and_mixed_rows(rows):
         extra = torch.tensor([max(b - 32, 0) * 64 for b in blocks], device='cuda', dtype=torch.int32)
         plan = torch.full((64, 8), -777, device='cuda', dtype=torch.int32)
         splits = torch.full((rows + 1,), -777, device='cuda', dtype=torch.int32)
-        _fresh_native_plan[(1,)](main, extra, plan, splits, rows, True, num_warps=1)
+        _fresh_native_plan[(1,)](main, extra, plan, splits, rows, True, *_plan_lanes(rows), num_warps=1)
         expected, expected_splits = _sequential_schedule(blocks)
         assert splits.tolist() == expected_splits
         actual = plan.tolist()

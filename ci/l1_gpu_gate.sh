@@ -150,6 +150,18 @@ for d in "$UP_TREE/python" /sglang-v0521/python /root/sglang-v0521-src/python; d
     [ -d "$d" ] && export PYTHONPATH="$d:$PYTHONPATH"
 done
 echo "L1: using GPU $GPU"
+# Memory envelope of the container (2026-12-03): the K8s lane lost two xdist
+# workers to "node down: Not properly terminated" while spawn-heavy files
+# (cpu_metadata_*, post_import*) each paid a full bridge install per child.
+# Measured in the CI image on nmz26 under a 64 GiB cgroup: 38.45 GiB and 142 s
+# for test_cpu_metadata_native.py, 9.19 GiB and 371 s for its transport file;
+# both now start their children bridge-free (0.46 GiB, 5.74 GiB). The limit was
+# not recorded at the time, so the OOM could only be inferred. Print the cgroup
+# bound and headroom once; the heartbeat does not poll it.
+for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+    [ -r "$f" ] && echo "L1: memory limit $(cat "$f") ($f)" && break
+done
+grep -E '^(MemTotal|MemAvailable)' /proc/meminfo | tr '\n' ' ' | sed 's/^/L1: host /'; echo
 
 # Cold-container relief (bw47 forensics 2026-10-20): import surface varies
 # 5-10x across boxes (34s/proc adapter boot, 241s adapter collection on
@@ -451,11 +463,18 @@ if [ -n "$UP_TREE" ] && [ "$L15_UPSTREAM_MODE" != "off" ]; then
         family_out="$L15_RESULT_ROOT/family-$(date +%Y%m%dT%H%M%S)-$$.json"
         echo "L1: === l15_family_matrix ($L15_FAMILY_MATRIX_MODE, families=$L15_FAMILY_MATRIX_FAMILIES) ==="
         family_rc=0
+        # A tree of another SGLang release than the matrix's default binding
+        # names its binding manifest through L15_UPSTREAM_MANIFEST.
+        family_binding=()
+        if [ -n "${L15_UPSTREAM_MANIFEST:-}" ]; then
+            family_binding=(--upstream-manifest "$L15_UPSTREAM_MANIFEST")
+        fi
         env HCU_DEEPGEMM_BRIDGE=1 PYTHONPATH="$ROOT:$UP_TREE/python" \
             python3 tools/l15_family_matrix.py run \
                 --up-tree "$UP_TREE" \
                 --adapter-root "$ROOT" \
                 --families "$L15_FAMILY_MATRIX_FAMILIES" \
+                "${family_binding[@]}" \
                 --out "$family_out" || family_rc=$?
         if [ "$family_rc" -eq 0 ]; then
             echo "L1: l15_family_matrix PASS (artifact=$family_out)"
