@@ -13,8 +13,10 @@ Imports stay framework-free at module load; every vLLM symbol is resolved inside
 """
 from __future__ import annotations
 
+import os
 import threading
 
+from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
 from hcu_adapter.infra.kill_switch import op_disabled
 
@@ -23,6 +25,7 @@ from hcu_adapter.infra.kill_switch import op_disabled
 # mode or a kill switch reaching only the bookkeeping would leave the documented
 # rollback path inert while the owned PCP classes were still built and executed.
 MODE_VARIABLE = 'HCU_VLLM_PCP_IMPL'
+ATTENTION_VARIABLE = 'VLLM_HCU_DSV41_PCP_ATTENTION'
 OP_NAME = 'vllm_pcp'
 Q_ROPE_OP = 'vllm_pcp_q_rope'
 
@@ -36,6 +39,7 @@ _q_rope_binding = None
 _q_rope_failure = None
 _forward_mqa_provider = None
 _kv_transfer_validator = None
+_automatic_defaults = False
 
 
 class PcpAttentionError(RuntimeError):
@@ -54,6 +58,34 @@ def selected_mode() -> str:
     if value not in ('stock', 'native'):
         raise PcpAttentionError(f'{MODE_VARIABLE} must be stock or native')
     return value
+
+
+def enable_automatic_pcp() -> None:
+    """Opt in from a Plugin that supports config-aware model selection."""
+    global _automatic_defaults
+    _automatic_defaults = True
+
+
+def may_select_native_pcp() -> bool:
+    """Allow startup bindings before a model's topology is available."""
+    if op_disabled(OP_NAME):
+        return False
+    value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
+    attention = os.environ.get(ATTENTION_VARIABLE)
+    attention_allowed = (
+        _automatic_defaults if attention is None
+        else attention.strip().lower() in ('1', 'true', 'yes', 'on')
+    )
+    return attention_allowed and (value == 'native' or (_automatic_defaults and source == 'default'))
+
+
+def mode_for_config(config) -> str:
+    mode = selected_mode()
+    if (mode == 'stock' and supports_native_pcp_defaults(config)
+            and hcu_env.resolve(MODE_VARIABLE, host='vllm')[1] == 'default'
+            and may_select_native_pcp()):
+        return 'native'
+    return mode
 
 
 def q_rope_selected() -> bool:
@@ -529,7 +561,7 @@ def select_attention(cfg):
     """
     from vllm.models.deepseek_v41.amd import model as native
 
-    if selected_mode() == 'stock' or not validate_config(cfg):
+    if mode_for_config(cfg) == 'stock' or not validate_config(cfg):
         return native._select_dsv4_attn_cls(cfg)
     if cfg.speculative_config is not None:
         from .pcp_dspark import HcuV41PcpDSparkAttention
