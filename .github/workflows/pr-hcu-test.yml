@@ -418,15 +418,11 @@ jobs:
       # tests/adapter/test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip needs a
       # JS runtime and the image has none: without this the PR lane is red on those three cases
       # (46594291936, 46628739189). The nightly installs node the same way before its gate.
+      # 15 min covers the one run that fills the shared cache on a bad egress day; the
+      # runs after it copy the 30 MiB tarball in seconds.
       - name: Install node (ui export round-trip tests)
-        timeout-minutes: 5
-        # A symlink, not $GITHUB_PATH: this self-hosted container runner does not apply the
-        # PATH file (46640406283: wget and tar succeeded, node was still not found).
-        run: |
-          wget -q https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.xz
-          tar -xf node-v24.18.0-linux-x64.tar.xz -C /opt
-          ln -sfn /opt/node-v24.18.0-linux-x64/bin/node /usr/local/bin/node
-          node --version
+        timeout-minutes: 15
+        run: bash ci/install_node.sh
 
       # W4-3: the kernels segment spreads over 4 pytest workers when pytest-xdist is importable.
       # The CI image ships without it and the gate then runs that tail serially (~250s slower,

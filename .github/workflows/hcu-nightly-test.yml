@@ -258,9 +258,7 @@ jobs:
         # tee 留一份给下面的 Summary 解析；pipefail 保证脚本失败不被 tee 的成功掩盖
         run: |
           set -o pipefail
-          wget https://nodejs.org/dist/v24.18.0/node-v24.18.0-linux-x64.tar.xz
-          tar -xf node-v24.18.0-linux-x64.tar.xz -C /opt
-          export PATH="/opt/node-v24.18.0-linux-x64/bin:$PATH"
+          bash ci/install_node.sh
           bash ci/l1_gpu_gate.sh 0 --up-tree "$HCU_UP_TREE" 2>&1 | tee /tmp/l15_run.log
 
       - name: Summarize L1.5 results
