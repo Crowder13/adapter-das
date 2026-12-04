@@ -267,9 +267,13 @@ def _check_stream_cache_bound():
 
 @pytest.mark.parametrize('m,n,k',[(6,32768,1280),(1,129280,5120),(42,5120,8192)])
 @torch.inference_mode()
-def test_projection_and_lm_head_match_current_provider_exactly(m,n,k):
-    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+def test_projection_and_lm_head_match_current_provider_exactly(m,n,k,tmp_path,monkeypatch):
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm, _library
     from lightop.gemm_ops import hipblaslt_w8a8_channelwise_gemm
+    # Regression tuning must not publish plans into the following service run.
+    lib = _library()
+    assert lib is not None
+    monkeypatch.setattr(lib, 'plan_root', tmp_path)
     torch.manual_seed(91)
     a=torch.randint(-127,128,(m,k),device='cuda',dtype=torch.int8)
     w=torch.randint(-127,128,(n,k),device='cuda',dtype=torch.int8)
