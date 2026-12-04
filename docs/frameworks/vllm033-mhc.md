@@ -27,7 +27,10 @@ AITER 模式的 delayed Pre 保持两段式：stage1 使用 `mhc_pre_gemm_sqrsum
 ## 实验性 DeepGEMM shifted 接缝
 
 `HCU_VLLM_MHC_MEGA` 接受显式 `0` 和 `1`。在 gfx938 的 AITER 模式下，已验证的
-vLLM 构建 `g7364da` 和 DeepGEMM 构建 `g793351` 默认开启，其他构建保持原路径。
+vLLM 构建 `g7364da` 上，Adapter 检查 DeepGEMM 的 `mega_mhc` 和
+`mega_mhc_prepare_fn` 原生绑定及参数接口。检查通过时，DeepSeek V4.1 Flash
+的 eager V2 PCP4/EP4 和 PCP8/EP8 默认开启。接口检查失败时，启动日志会记录
+DeepGEMM 版本和原因，使用普通 mHC 路径。已验证的 `g793351` 组合继续沿用原有默认范围。
 显式 `1` 需要 aiter 模式、gfx938、vLLM 0.33 和包含 Mega mHC 的 DeepGEMM 构建。
 核对过的供应商源码为
 `090ed77f489644c36388dc0bbc348011cfa18a04`（`publish/ys_develop_Mega_MHC`），
