@@ -688,6 +688,9 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_minimax_abi import install as install_minimax_abi
 
         install_minimax_abi()
+        from hcu_adapter.bridges.vllm_minimax_sparse import install as install_minimax_sparse
+
+        install_minimax_sparse()
         context = ExtensionContext(
             adapter_version=_installed_adapter_version(),
             vllm_version=vllm_version,

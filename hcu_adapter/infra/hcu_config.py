@@ -296,6 +296,11 @@ BACKEND_CATALOG = {
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
     },
+    "vllm_minimax_m3_sparse_decode": {
+        "var": None, "summary": "M3 HCU one-stage sparse decode launch",
+        "backends": {"native-one-stage": {"status": "candidate",
+            "note": "Core math retained; exact AST; GPU numeric/Graph/model gates pending."}},
+    },
     "vllm_minimax_qknorm_abi": {
         "var": None,
         "summary": "vLLM MiniMax fused qknorm native ABI compatibility",
