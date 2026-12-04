@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""DTK dense FP8 FlashMLA for the vLLM ROCm backend registry."""
+"""DTK dense FlashMLA for the vLLM ROCm backend registry."""
 
 from dataclasses import dataclass
 from functools import wraps
@@ -8,9 +8,12 @@ from functools import wraps
 import torch
 
 from flash_mla.flash_mla_interface import (
+    FlashMLASchedMeta,
+    flash_mla_with_kvcache,
     flash_mla_with_kvcache_fp8,
     flash_mla_with_kvcache_quantization,
     get_mla_decoding_metadata_dense_fp8,
+    get_mla_metadata,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonDecodeMetadata,
@@ -21,6 +24,10 @@ from vllm.model_executor.layers.attention.mla_attention import (
 )
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla.flashmla import FlashMLABackend
+from vllm.v1.attention.backends.utils import (
+    reshape_attn_output_for_spec_decode,
+    reshape_query_for_spec_decode,
+)
 
 from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
     gather_dense_e5m2,
@@ -28,6 +35,8 @@ from hcu_adapter.kernels.vllm_dense_e5m2_cache_triton import (
 )
 
 BACKENDS = {
+    'auto': f'{__name__}.HcuDenseBF16FlashMLABackend',
+    'bfloat16': f'{__name__}.HcuDenseBF16FlashMLABackend',
     'fp8_e5m2': f'{__name__}.HcuDenseFlashMLABackend',
     'fp8_e4m3': f'{__name__}.HcuDenseE4M3FlashMLABackend',
 }
@@ -105,6 +114,37 @@ def expand_decode_rows(block_table, seq_lens, query_len):
 class DenseDecodeMetadata(MLACommonDecodeMetadata):
     tile_scheduler_metadata: torch.Tensor
     num_splits: torch.Tensor
+
+
+@dataclass
+class DenseBF16DecodeMetadata(MLACommonDecodeMetadata):
+    scheduler_metadata: FlashMLASchedMeta
+
+
+class DenseBF16MetadataBuilder(
+    MLACommonMetadataBuilder[MLACommonMetadata[DenseBF16DecodeMetadata]]
+):
+    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    query_len_support = QueryLenSupport.UNIFORM
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(
+            kv_cache_spec, layer_names, vllm_config, device, MLACommonMetadata
+        )
+
+    def _build_decode(
+        self, block_table_tensor, seq_lens_device, max_seq_len,
+        query_start_loc_cpu, query_start_loc_device, num_decode_tokens,
+        max_query_len, dcp_tot_seq_lens_device,
+    ):
+        # DTK schedules BF16 from the live lengths on the first layer.
+        scheduler_metadata, _ = get_mla_metadata()
+        return DenseBF16DecodeMetadata(
+            block_table=block_table_tensor,
+            seq_lens=seq_lens_device,
+            dcp_tot_seq_lens=None,
+            scheduler_metadata=scheduler_metadata,
+        )
 
 
 class DenseMetadataBuilder(
@@ -246,6 +286,33 @@ class DenseE4M3Impl(MLACommonImpl[MLACommonMetadata[DenseDecodeMetadata]]):
         return output.squeeze(1), lse.squeeze(-1)
 
 
+class DenseBF16Impl(MLACommonImpl[MLACommonMetadata[DenseBF16DecodeMetadata]]):
+    supports_dcp = False
+    supports_pcp = False
+    can_return_lse_for_decode = True
+
+    def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
+        decode = attn_metadata.decode
+        assert decode is not None
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        query = reshape_query_for_spec_decode(q, attn_metadata.num_decodes)
+        output, lse = flash_mla_with_kvcache(
+            q=query,
+            k_cache=kv_c_and_k_pe_cache.unsqueeze(-2),
+            block_table=decode.block_table,
+            cache_seqlens=decode.seq_lens,
+            head_dim_v=self.kv_lora_rank,
+            tile_scheduler_metadata=decode.scheduler_metadata,
+            softmax_scale=self.scale,
+            causal=True,
+            is_fp8_kvcache=False,
+        )
+        return reshape_attn_output_for_spec_decode(output), lse.transpose(1, 2).reshape(
+            -1, query.size(2)
+        )
+
+
 class HcuDenseFlashMLABackend(FlashMLABackend):
     supported_dtypes = [torch.bfloat16]
     supported_kv_cache_dtypes = ['fp8_e5m2']
@@ -276,3 +343,15 @@ class HcuDenseE4M3FlashMLABackend(HcuDenseFlashMLABackend):
     @staticmethod
     def get_impl_cls():
         return DenseE4M3Impl
+
+
+class HcuDenseBF16FlashMLABackend(HcuDenseFlashMLABackend):
+    supported_kv_cache_dtypes = ['auto', 'bfloat16']
+
+    @staticmethod
+    def get_builder_cls():
+        return DenseBF16MetadataBuilder
+
+    @staticmethod
+    def get_impl_cls():
+        return DenseBF16Impl

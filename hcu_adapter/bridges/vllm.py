@@ -554,7 +554,12 @@ def _hcu_platform_class() -> type:
                 and not uses_sparse
                 and (
                     detect_hcu().architecture, attn_selector_config.kv_cache_dtype,
-                ) in {("gfx936", "fp8_e5m2"), ("gfx938", "fp8_e4m3")}
+                ) in {
+                    ("gfx936", "auto"),
+                    ("gfx936", "bfloat16"),
+                    ("gfx936", "fp8_e5m2"),
+                    ("gfx938", "fp8_e4m3"),
+                }
             ):
                 from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
 
