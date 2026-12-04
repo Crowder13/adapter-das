@@ -479,6 +479,10 @@ def dense_e5m2_impl(make_dense_flashmla_impl):
     [
         ('gfx938', 'fp8_e4m3', False, True),
         ('gfx936', 'fp8_e5m2', False, True),
+        ('gfx936', 'auto', False, True),
+        ('gfx936', 'bfloat16', False, True),
+        ('gfx936', 'auto', True, False),
+        ('gfx938', 'auto', False, False),
         ('gfx936', 'fp8_e4m3', False, False),
         ('gfx938', 'fp8_e5m2', False, False),
         ('gfx938', 'fp8_e4m3', True, False),
@@ -569,6 +573,56 @@ def test_dense_e5m2_keeps_queries_unquantized(dense_e5m2_impl):
     assert dense_e5m2_impl.supports_quant_query_input is False
 
 
+@pytest.mark.parametrize('query_len', [1, 4])
+def test_dense_bf16_flashmla_uses_native_causal_decode(
+    monkeypatch, make_dense_flashmla_impl, query_len,
+):
+    import torch
+    from vllm.v1.attention.backends import registry as vllm_registry
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    monkeypatch.setattr(vllm_registry, '_ATTN_OVERRIDES', {})
+    dense.register_backend('auto')
+    backend = vllm_registry.AttentionBackendEnum.FLASHMLA.get_class()
+    assert backend is dense.HcuDenseBF16FlashMLABackend
+    assert backend.supported_kv_cache_dtypes == ['auto', 'bfloat16']
+    impl = make_dense_flashmla_impl(backend.get_impl_cls(), 'auto')
+    q_nope = torch.zeros((2 * query_len, 16, 512), dtype=torch.bfloat16)
+    q_rope = torch.zeros((2 * query_len, 16, 64), dtype=torch.bfloat16)
+    cache = torch.zeros((1, 64, 576), dtype=torch.bfloat16)
+    blocks = torch.zeros((2, 1), dtype=torch.int32)
+    lengths = torch.tensor([31, 47], dtype=torch.int32)
+    scheduler_metadata = object()
+    monkeypatch.setattr(dense, 'get_mla_metadata', lambda: (scheduler_metadata, None))
+    builder_cls = backend.get_builder_cls()
+    builder = object.__new__(builder_cls)
+    starts = torch.arange(3, dtype=torch.int32) * query_len
+    decode = builder._build_decode(blocks, lengths, 47, starts, starts, 2 * query_len,
+                                   query_len, None)
+
+    calls = []
+
+    def vendor(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((2, query_len, 16, 512)), torch.zeros((2, 16, query_len))
+
+    monkeypatch.setattr(dense, 'flash_mla_with_kvcache', vendor)
+    out, lse = impl.forward_mqa(
+        (q_nope, q_rope), cache, SimpleNamespace(decode=decode, num_decodes=2), None,
+    )
+    assert out.shape == (2 * query_len, 16, 512)
+    assert lse.shape == (2 * query_len, 16)
+    assert len(calls) == 1
+    call = calls[0]
+    assert call['q'].shape == (2, query_len, 16, 576)
+    assert call['q'].dtype == call['k_cache'].dtype == torch.bfloat16
+    assert call['k_cache'].data_ptr() == cache.data_ptr()
+    assert call['block_table'] is blocks and call['cache_seqlens'] is lengths
+    assert call['tile_scheduler_metadata'] is scheduler_metadata
+    assert call['causal'] is True and call['is_fp8_kvcache'] is False
+
+
 @pytest.fixture
 def gfx936_device():
     import torch
@@ -579,6 +633,57 @@ def gfx936_device():
     if not torch.cuda.get_device_properties(device).gcnArchName.startswith('gfx936'):
         pytest.skip('covers the gfx936 FlashMLA backend')
     return device
+
+
+@pytest.mark.parametrize('query_len', [1, 4])
+def test_dense_bf16_flashmla_graph_reads_live_kv(
+    gfx936_device, make_dense_flashmla_impl, query_len,
+):
+    import torch
+
+    from hcu_adapter.kernels import vllm_dense_flashmla_dtk as dense
+
+    device = gfx936_device
+    rng = torch.Generator(device=device).manual_seed(17)
+    q = torch.randn((2 * query_len, 16, 576), device=device, generator=rng).bfloat16()
+    cache = torch.randn((32, 64, 576), device=device, generator=rng).bfloat16()
+    blocks = torch.arange(32, device=device, dtype=torch.int32).view(2, 16)
+    seq_lens = torch.tensor([257, 1024], device=device, dtype=torch.int32)
+    starts = torch.arange(3, dtype=torch.int32) * query_len
+    builder = object.__new__(dense.DenseBF16MetadataBuilder)
+    impl = make_dense_flashmla_impl(dense.DenseBF16Impl, 'auto')
+
+    def build():
+        decode = builder._build_decode(blocks, seq_lens, 1024, starts, starts,
+                                       2 * query_len, query_len, None)
+        return SimpleNamespace(decode=decode, num_decodes=2)
+
+    def reference():
+        outputs = []
+        for request, length in enumerate(seq_lens.tolist()):
+            k = cache[blocks[request].long()].flatten(0, 1)[:length].float()
+            for column in range(query_len):
+                stop = length - query_len + column + 1
+                logits = (q[request * query_len + column].float() @ k[:stop].T) * impl.scale
+                outputs.append(logits.softmax(dim=-1) @ k[:stop, :512])
+        return torch.stack(outputs)
+
+    eager, _ = impl.forward_mqa(q, cache, build(), None)
+    torch.testing.assert_close(eager.float(), reference(), atol=0.025, rtol=0.025)
+    graph = torch.cuda.CUDAGraph()
+    metadata = build()
+    with torch.cuda.graph(graph):
+        replay, _ = impl.forward_mqa(q, cache, metadata, None)
+    graph.replay()
+    torch.testing.assert_close(replay, eager)
+
+    q.copy_(q.roll(1, dims=-1))
+    blocks.copy_(blocks.flip(1))
+    seq_lens.copy_(torch.tensor([67, 521], device=device, dtype=torch.int32))
+    graph.replay()
+    eager, _ = impl.forward_mqa(q, cache, build(), None)
+    torch.testing.assert_close(replay, eager)
+    torch.testing.assert_close(replay.float(), reference(), atol=0.025, rtol=0.025)
 
 
 def test_dense_e5m2_bf16_mtp_graph_matches_reference(gfx936_device, dense_e5m2_impl):
