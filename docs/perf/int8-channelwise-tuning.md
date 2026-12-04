@@ -9,8 +9,23 @@ the official provider.
 Serving does not time algorithms. On its first eager call for a shape it reads
 a previously tuned solution name or uses the vendor's default heuristic.
 An unseen shape during graph capture uses the official provider; a subsequent
-eager call can prepare it. Handles and descriptors are private to each device
-and host thread, and graph replay always reads the current inputs and scales.
+eager call can prepare it. Eager handles and descriptors are private to each
+device, host thread and stream. Warmup on the capture stream also reserves a
+separate handle before capture starts. Each capture stream transfers its spare
+to the capturing graph; another graph or eager call never reuses that handle.
+This matters because hipBLASLt stores split-K synchronization flags in its
+handle, even for algorithms requesting zero caller workspace.
+
+HIP graph user objects retain captured handles across graph instantiation,
+pending launches and capturing-thread exit. Their callbacks enqueue cleanup;
+the next eager call on the owning device destroys retired handles outside
+capture. Graph replay always reads the current inputs and scales. The cache
+admits four explicit eager streams and 32 live captured handles per device and
+host thread; default streams remain available. Cold captures and captures
+exceeding the budget use the official provider without allocating HIP resources
+or querying algorithms during capture. Each graph handle adds the vendor's
+handle allocation to device memory; it does not change the service's graph
+buckets or memory-utilization setting.
 
 To tune, call the provider in an independent process, before starting distributed
 serving, using representative shapes and the same GPU and DTK installation:

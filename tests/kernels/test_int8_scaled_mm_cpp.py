@@ -3,6 +3,7 @@
 """Vendor algorithm changes preserve integer math, tails, and graph input ownership."""
 import subprocess
 import sys
+from functools import lru_cache
 
 import pytest
 import torch
@@ -27,21 +28,20 @@ def _independent(actual,a,w,sa,sw):
     torch.testing.assert_close(actual.cpu(),expected.bfloat16(),rtol=0,atol=0)
 
 
+@lru_cache(maxsize=1)
+def _capture_stream():
+    return torch.cuda.Stream()
+
+
 def _capture_scaled_mm(stream, a, w, sa, sw):
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
-    # The adapter rebinds the linear module's alias. Warm the original kernel
-    # directly so fallback setup cannot admit streams to the vendor cache.
-    from vllm.model_executor.layers.quantization.compressed_tensors.triton_scaled_mm import (
-        triton_scaled_mm,
-    )
-
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        triton_scaled_mm(a, w.t(), sa, sw, torch.bfloat16)
+        assert try_scaled_mm(a, w, sa, sw) is not None
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        assert try_scaled_mm(a, w, sa, sw) is None
-        output = triton_scaled_mm(a, w.t(), sa, sw, torch.bfloat16)
+        output = try_scaled_mm(a, w, sa, sw)
+        assert output is not None  # This test must capture the vendor provider.
     return graph, output
 
 
@@ -68,15 +68,9 @@ def test_continuous_rows_and_odd_matrix_tails():
 
 @pytest.mark.parametrize('m,n,k',[(7,192,256),(65,1024,512),(129,3073,513),(513,257,131)])
 @torch.inference_mode()
-def test_graph_replay_reads_changed_inputs(m,n,k,monkeypatch):
-    from vllm.model_executor.kernels.linear.scaled_mm import triton
-
-    def rebound_alias(*args, **kwargs):
-        pytest.fail('graph fallback must bypass the bridge alias')
-
-    monkeypatch.setattr(triton, 'triton_scaled_mm', rebound_alias)
+def test_graph_replay_reads_changed_inputs(m,n,k):
     a,w,sa,sw=_inputs(m,n,k)
-    graph,out=_capture_scaled_mm(torch.cuda.Stream(),a,w,sa,sw)
+    graph,out=_capture_scaled_mm(_capture_stream(),a,w,sa,sw)
     for _ in range(2):
         a.random_(-8,9);w.random_(-8,9);sa.mul_(.5);sw.mul_(2.)
         graph.replay()
@@ -105,10 +99,122 @@ def _check_concurrent_graph_replays():
         for (graph, _), stream in zip(captures, replay_streams):
             with torch.cuda.stream(stream):
                 graph.replay()
+        # Eager work on the capture stream must not reuse either graph handle.
+        with torch.cuda.stream(capture_stream):
+            assert try_scaled_mm(*inputs[0]) is not None
     for stream in replay_streams:
         torch.cuda.current_stream().wait_stream(stream)
     for (_, output), args in zip(captures, inputs):
         _independent(output, *args)
+
+
+def test_graph_survives_capturing_thread_exit():
+    _run_with_fresh_stream_cache(_check_capture_thread_exit)
+
+
+def test_parallel_branches_of_one_graph_use_separate_handles():
+    _run_with_fresh_stream_cache(_check_multistream_capture)
+
+
+@torch.inference_mode()
+def _check_multistream_capture():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    inputs = [_inputs(29, 160, 240), _inputs(43, 128, 256)]
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for stream, args in zip(streams, inputs):
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*args) is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=streams[0]):
+        streams[1].wait_stream(streams[0])
+        first = try_scaled_mm(*inputs[0])
+        with torch.cuda.stream(streams[1]):
+            second = try_scaled_mm(*inputs[1])
+        streams[0].wait_stream(streams[1])
+        assert first is not None and second is not None
+    for _ in range(4):
+        for args in inputs:
+            args[0].random_(-8, 9)
+        graph.replay()
+        for output, args in zip((first, second), inputs):
+            _independent(output, *args)
+
+
+@torch.inference_mode()
+def _check_capture_thread_exit():
+    from concurrent.futures import ThreadPoolExecutor
+    args = _inputs(29, 160, 240)
+    torch.cuda.synchronize()
+
+    @torch.inference_mode()
+    def capture():
+        return _capture_scaled_mm(torch.cuda.Stream(), *args)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        graph, output = executor.submit(capture).result()
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        args[0].random_(-8, 9)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    _independent(output, *args)
+
+
+def test_cold_capture_does_not_create_handles_or_plans():
+    _run_with_fresh_stream_cache(_check_cold_capture)
+
+
+@torch.inference_mode()
+def _check_cold_capture():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm, _library
+    args = _inputs(29, 160, 240)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert try_scaled_mm(*args) is None
+    assert _library.cache_info().currsize == 0
+    with torch.cuda.stream(stream):
+        assert try_scaled_mm(*args) is not None
+    cold_args = _inputs(31, 160, 240)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert try_scaled_mm(*cold_args) is None
+
+
+def test_graph_handle_budget_and_release():
+    _run_with_fresh_stream_cache(_check_graph_handle_budget)
+
+
+@torch.inference_mode()
+def _check_graph_handle_budget():
+    import gc
+    import time
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    args = _inputs(29, 160, 240)
+    stream = torch.cuda.Stream()
+    graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(32)]
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert try_scaled_mm(*args) is None
+    for graph in graphs:
+        graph.reset()
+    graphs.clear()
+    gc.collect()
+    torch.cuda.synchronize()
+    # HIP may finish user-object callbacks asynchronously after reset().
+    deadline = time.monotonic() + 5
+    while True:
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*args) is not None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = try_scaled_mm(*args)
+        if output is not None:
+            graph.replay()
+            _independent(output, *args)
+            break
+        assert time.monotonic() < deadline, 'graph handles were not released'
+        time.sleep(.01)
 
 
 def test_different_shapes_on_concurrent_streams():
@@ -189,7 +295,7 @@ def test_former_legacy_failures_write_correct_results_and_replay(m, k):
     actual = try_scaled_mm(a, w, sa, sw)
     assert actual is not None
     _independent(actual[:, columns], a, w[columns], sa, sw[columns])
-    graph, replayed = _capture_scaled_mm(torch.cuda.Stream(), a, w, sa, sw)
+    graph, replayed = _capture_scaled_mm(_capture_stream(), a, w, sa, sw)
     a.random_(-8, 9)
     w.random_(-8, 9)
     sa.mul_(.5)

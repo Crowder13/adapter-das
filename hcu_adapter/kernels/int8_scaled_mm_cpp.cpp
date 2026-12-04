@@ -10,6 +10,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -26,11 +27,45 @@ void hip_check(hipError_t status) {
 struct Handle {
     hipblasLtHandle_t value=nullptr;
 
-    Handle() {check(hipblasLtCreate(&value));}
+    Handle() {
+        check(hipblasLtCreate(&value));
+        // Creation queues synchronizer initialization on the legacy stream.
+        // A nonblocking capture/replay stream must not race that memset.
+        const auto status=hipStreamSynchronize(nullptr);
+        if(status!=hipSuccess) {hipblasLtDestroy(value);value=nullptr;hip_check(status);}
+    }
     Handle(const Handle&)=delete;
     Handle& operator=(const Handle&)=delete;
-    ~Handle() {hipblasLtDestroy(value);}
+    ~Handle() {if(value)hipblasLtDestroy(value);}
 };
+
+// HIP user-object destructors cannot call HIP. Defer handle destruction until
+// an eager call on its device; the graph/exec (including pending launches) owns
+// the reference until HIP invokes this callback. Keep the host queue alive at
+// shutdown, when HIP may still invoke callbacks from its own threads.
+struct RetiredHandle {int device;Handle* handle;};
+struct RetiredHandles {std::mutex mutex;std::vector<RetiredHandle> values;};
+RetiredHandles& retired_handles() {static auto* queue=new RetiredHandles;return *queue;}
+void retire_graph_handle(void* raw) {
+    auto* item=static_cast<RetiredHandle*>(raw);
+    auto& queue=retired_handles();
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    queue.values.push_back(*item);
+    delete item;
+}
+void collect_graph_handles(int device) {
+    std::vector<Handle*> handles;
+    auto& queue=retired_handles();
+    {
+        std::lock_guard<std::mutex> lock(queue.mutex);
+        auto& values=queue.values;
+        for(auto entry=values.begin();entry!=values.end();) {
+            if(entry->device==device) {handles.push_back(entry->handle);entry=values.erase(entry);}
+            else ++entry;
+        }
+    }
+    for(auto* handle:handles)delete handle;
+}
 void save_plan(const std::string& filename,const std::string& solution) {
     // Tuning threads may concurrently publish the same geometry. Each writes
     // a fresh inode before atomically replacing the plan in the same directory.
@@ -189,10 +224,66 @@ struct State {
 struct StreamPlans {
     Handle handle;
     std::map<std::tuple<int,int,int>,std::unique_ptr<State>> shapes;
+    // Warmup prepares one spare outside capture. Its ownership is transferred
+    // to the first graph using it, and subsequent warmups prepare a new spare.
+    std::unique_ptr<Handle> capture_spare;
 };
 using StreamKey=std::tuple<int,bool,unsigned long long>;
 thread_local std::map<StreamKey,StreamPlans> streams;
 constexpr int max_explicit_streams=4;
+constexpr int max_capture_handles=32;
+
+// Weak ownership here is essential: thread exit must not destroy a handle
+// that a live graph can replay on another thread or stream.
+using CaptureKey=std::tuple<int,unsigned long long,StreamKey>;
+struct CaptureHandle {Handle* handle;};
+thread_local std::map<CaptureKey,std::weak_ptr<CaptureHandle>> captures;
+
+void prune_captures() {
+    for(auto entry=captures.begin();entry!=captures.end();) {
+        if(entry->second.expired())entry=captures.erase(entry);
+        else ++entry;
+    }
+}
+int capture_count(int device) {
+    int count=0;
+    for(const auto& entry:captures)if(std::get<0>(entry.first)==device)++count;
+    return count;
+}
+
+// The graph keeps a shared host token. The token's deleter only queues the
+// HIP resource for later collection, never calls HIP from a callback.
+void release_capture_token(void* raw) {
+    delete static_cast<std::shared_ptr<CaptureHandle>*>(raw);
+}
+Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
+                       const StreamKey& stream_id,StreamPlans& plans) {
+    const CaptureKey key{device,id,stream_id};
+    auto entry=captures.find(key);
+    if(entry!=captures.end()) {
+        auto token=entry->second.lock();
+        return token ? token->handle : nullptr;
+    }
+    if(!plans.capture_spare || capture_count(device)>=max_capture_handles)return nullptr;
+    // Construct host bookkeeping before transferring the spare. On failure,
+    // its deleter defers HIP destruction even while the stream is capturing.
+    auto retired=std::make_unique<RetiredHandle>(RetiredHandle{device,nullptr});
+    auto value=std::make_unique<CaptureHandle>(CaptureHandle{plans.capture_spare.get()});
+    auto* item=retired.release();plans.capture_spare.release();
+    auto token=std::shared_ptr<CaptureHandle>(value.release(),
+        [item](CaptureHandle* value) {
+            item->handle=value->handle;retire_graph_handle(item);delete value;
+        });
+    auto* owner=new std::shared_ptr<CaptureHandle>(token);
+    hipUserObject_t object=nullptr;
+    const auto created=hipUserObjectCreate(&object,owner,release_capture_token,1,
+                                          hipUserObjectNoDestructorSync);
+    if(created!=hipSuccess) {delete owner;hip_check(created);}
+    const auto retained=hipGraphRetainUserObject(graph,object,1,hipGraphUserObjectMove);
+    if(retained!=hipSuccess) {(void)hipUserObjectRelease(object,1);hip_check(retained);}
+    captures.emplace(key,token);
+    return token->handle;
+}
 
 bool can_admit_explicit_stream(int device) {
     int count=0;
@@ -216,15 +307,20 @@ StreamKey stream_key(int device,hipStream_t stream) {
 extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         const void* sa,const void* sw,void* out,void* raw_stream,
         const char* cache_directory,int allow_tune) {
-    // A captured matmul retains its handle's synchronizer. Graph replay can
-    // run on a different stream, so capture must use the original provider.
-    if(!allow_tune)return 0;
     try {
         int device;hip_check(hipGetDevice(&device));
         auto stream=static_cast<hipStream_t>(raw_stream);
+        hipStreamCaptureStatus capture_status;
+        unsigned long long capture_id=0;hipGraph_t graph=nullptr;
+        hip_check(hipStreamGetCaptureInfo_v2(stream,&capture_status,&capture_id,&graph));
+        if(capture_status==hipStreamCaptureStatusInvalidated)return 0;
+        const bool capturing=capture_status==hipStreamCaptureStatusActive;
+        if(capturing ? allow_tune!=0 : allow_tune==0)return 0;
+        if(!capturing) {collect_graph_handles(device);prune_captures();}
         const auto stream_id=stream_key(device,stream);
         auto plans=streams.find(stream_id);
         if(plans==streams.end()) {
+            if(capturing)return 0;
             // Keep the default streams available even after exhausting the
             // explicit-stream budget. Cached handles may still be in flight.
             if(std::get<1>(stream_id) && !can_admit_explicit_stream(device))return 0;
@@ -234,10 +330,17 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         auto key=std::make_tuple(m,n,k);
         auto entry=cache.find(key);
         if(entry==cache.end()) {
+            if(capturing)return 0;
             entry=cache.emplace(key,std::make_unique<State>(plans->second.handle.value,m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
+        if(capturing) {
+            if(!state.ready)return 0;
+            auto* owned=capture_handle(device,capture_id,graph,stream_id,plans->second);
+            if(!owned)return 0;
+            state.run(owned->value,state.algo,a,w,out,stream);return 1;
+        }
         if(!state.ready || (allow_tune==2 && !state.tuned)) {
             const std::string filename=cache_directory && *cache_directory ?
                 std::string(cache_directory)+"/"+std::to_string(m)+"_"+
@@ -245,6 +348,9 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
             state.tune(a,w,out,stream,filename,allow_tune==2);
             if(!state.ready) {state.rejected=true;return 0;}
         }
+        if(allow_tune==1 && !plans->second.capture_spare
+                && capture_count(device)<max_capture_handles)
+            plans->second.capture_spare=std::make_unique<Handle>();
         state.run(state.handle,state.algo,a,w,out,stream);return 1;
     } catch(...) {return -1;}
 }
