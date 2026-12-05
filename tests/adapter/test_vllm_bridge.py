@@ -44,6 +44,7 @@ def _stub_runtime_owners(monkeypatch, calls=None, *, preserve=()):
         ('vllm_flashmla_decode', 'install', 'decode'),
         ('vllm_pcp', 'install', 'pcp'),
         ('vllm_minimax_abi', 'install', 'minimax-abi'),
+        ('vllm_minimax_sparse', 'install', 'minimax-sparse'),
     ):
         if name in preserve:
             continue
@@ -335,7 +336,7 @@ def test_runtime_plugin_runs_guards_then_extensions_once_and_keeps_reports(
         "fp8",
         "scaled-mm",
         *(["input-fp8", "input-int8"] if version == "0.33.0" else []),
-        "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi",
+        "allreduce", "mhc", "indexer", "sparse-flashmla", "prefill", "decode", "pcp", "minimax-abi", "minimax-sparse",
         "adapter-version",
         ("extensions", "0.1.0", version),
     ]
@@ -430,6 +431,7 @@ def test_hcu_platform_defaults_to_triton_and_routes_flash_to_plugin(
     registry = ModuleType("vllm.v1.attention.backends.registry")
     registry.AttentionBackendEnum = SimpleNamespace(
         FLASH_ATTN="FLASH_ATTN",
+        FLASHMLA="FLASHMLA",
         FLASHMLA_SPARSE="FLASHMLA_SPARSE",
         TRITON_ATTN="TRITON_ATTN",
     )
@@ -535,6 +537,7 @@ def test_hcu_platform_rejects_invalid_flash_plugin_configuration(monkeypatch):
     registry = ModuleType("vllm.v1.attention.backends.registry")
     registry.AttentionBackendEnum = SimpleNamespace(
         FLASH_ATTN="FLASH_ATTN",
+        FLASHMLA="FLASHMLA",
         FLASHMLA_SPARSE="FLASHMLA_SPARSE",
         TRITON_ATTN="TRITON_ATTN",
     )

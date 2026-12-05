@@ -1,6 +1,6 @@
 # 算子档位矩阵（自动生成，勿手改）
 
-> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-02）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
+> 生成：`python tools/gen_tier_matrix.py`（最近 2026-12-05）；事实源 = `BACKEND_CATALOG`（hcu_adapter/infra/hcu_config.py）。
 > L0 `impl-naming` 做新鲜度校验改表须随 catalog 同 commit（governance §3b）。
 > 文件命名导航规则见 governance §3b；缺档 = 该行空白——那是实现排期的直接输入。
 
@@ -290,6 +290,16 @@ MiniMax PCP8 native-MSA prefill and static-selector fusion (Plugin provider)
 |---|---|
 | triton | candidate Default in the admitted MiniMax path |
 | stock | candidate Explicit startup comparison: preserv |
+
+路由变量：（auto）
+
+## vllm_minimax_m3_sparse_decode
+
+M3 HCU one-stage sparse decode launch
+
+| 档位 | 状态 / 备注 |
+|---|---|
+| native-one-stage | candidate Core math retained; exact AST; GPU n |
 
 路由变量：（auto）
 
