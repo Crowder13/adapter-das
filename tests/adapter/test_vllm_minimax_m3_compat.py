@@ -58,3 +58,24 @@ def test_cache_export_delegates_exact_call_without_rewriting_vendor(monkeypatch)
     export=shim._extra('aiter')['reshape_and_cache']
     assert export('k','v',slots='mapping')=='native'
     assert calls==[(('k','v'),{'slots':'mapping'})]
+
+
+def test_source_fingerprint_python_schema_and_dump_independence(monkeypatch):
+    import ast
+    import copy
+    from hcu_adapter.bridges import vllm_minimax_sparse as bridge
+    node = ast.parse("def f(x):\n    return x + 1\n").body[0]
+    baseline = bridge.source_fingerprint(node)
+    old = copy.deepcopy(node)
+    old._fields = tuple(f for f in old._fields if f != "type_params")
+    new = copy.deepcopy(node)
+    new._fields = (*old._fields, "type_params")
+    new.type_params = []
+    assert bridge.source_fingerprint(old) == baseline
+    assert bridge.source_fingerprint(new) == baseline
+    monkeypatch.setattr(ast, "dump", lambda *a, **k: "different Python dump")
+    assert bridge.source_fingerprint(new) == baseline
+    changed = ast.parse("def f(x):\n    return x + 2\n").body[0]
+    assert bridge.source_fingerprint(changed) != baseline
+    new.type_params = [ast.Name(id="T", ctx=ast.Load())]
+    assert bridge.source_fingerprint(new) != baseline

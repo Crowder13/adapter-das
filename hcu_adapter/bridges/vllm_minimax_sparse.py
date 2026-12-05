@@ -6,12 +6,32 @@ import hashlib
 import importlib.abc
 import importlib.machinery
 import inspect
+import json
 import sys
 from hcu_adapter.infra.kill_switch import op_disabled
 
 TARGET='vllm.models.minimax_m3.common.ops.sparse_attn'
 OP='vllm_minimax_m3_sparse_decode'
-EXPECTED_SOURCE='24cd1c0f7c04394ba0c577ab3f8cbf8be7e135332ded0adbd252f57a2593a576'
+EXPECTED_SOURCE='52fbd8e4b6fa893f2102d2657184f1501630da25e3abe62363405ee9b786a5c7'
+
+
+def source_fingerprint(function):
+    """Canonical AST independent of CPython dump formatting and empty generics."""
+    def canonical(node):
+        if isinstance(node, ast.AST):
+            fields = {}
+            for name, value in ast.iter_fields(node):
+                # Added in Python 3.12. Nonempty generics remain part of identity.
+                if name == "type_params" and not value:
+                    continue
+                fields[name] = canonical(value)
+            return [type(node).__name__, fields]
+        if isinstance(node, list):
+            return [canonical(value) for value in node]
+        return node
+    payload = json.dumps(canonical(function), sort_keys=True,
+                         separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class OneStageKernel:
@@ -40,7 +60,7 @@ def bind(module):
     source=inspect.getsource(module.minimax_m3_sparse_attn_decode)
     tree=ast.parse(source)
     function=next(x for x in tree.body if isinstance(x,ast.FunctionDef))
-    if hashlib.sha256(ast.dump(function,include_attributes=False).encode()).hexdigest()!=EXPECTED_SOURCE:
+    if source_fingerprint(function)!=EXPECTED_SOURCE:
         raise RuntimeError('M3 sparse decode source drift; review launch contract')
     if op_disabled(OP):
         raise RuntimeError('M3 HCU sparse decode compatibility disabled')
