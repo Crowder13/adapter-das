@@ -5,6 +5,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export HCU_ADAPTER_HOST=none
+# Packaging SCM subprocesses use this step's HOME and need the same checkout trust.
+git config --global --add safe.directory "$ROOT"
 if [ -n "${1:-}" ]; then
     expected_tree="${2:-}"
     [[ "$expected_tree" =~ ^[0-9a-f]{40}$ ]] \

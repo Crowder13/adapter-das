@@ -63,9 +63,47 @@ class WorkflowTests(unittest.TestCase):
             commit()
             for tree in (expected, ""):
                 result = subprocess.run(["bash", str(script), "/missing-ci-wheels", tree],
-                                        capture_output=True, text=True, timeout=10)
+                                        capture_output=True, text=True, timeout=10,
+                                        env={**os.environ, "GIT_CONFIG_GLOBAL": str(root/"isolated.gitconfig")})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Git tree mismatch", result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "CI installation requires Bash")
+    def test_build_subprocess_trusts_only_this_checkout_with_foreign_owner(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)/"checkout with spaces"
+            (root/"ci").mkdir(parents=True)
+            (root/"packaging").mkdir()
+            script = root/"ci/vllm_validation_install.sh"
+            script.write_text((ROOT/"ci/vllm_validation_install.sh").read_text())
+            (root/"packaging/build.sh").write_text(
+                "set -e\npython3 - <<'PY'\nimport subprocess\n"
+                "subprocess.check_call(['git', 'status', '--porcelain'])\n"
+                "subprocess.check_call(['git', 'describe', '--always'])\n"
+                "print('SCM_NESTED_GIT_OK')\nPY\nexit 86\n")
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.name=CI", "-c", "user.email=ci@example.test",
+                            "commit", "-qm", "fixture"], check=True)
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": str(Path(temp)/"isolated.gitconfig"),
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_COUNT": "0"}
+            env.pop("GIT_CONFIG_PARAMETERS", None)
+            probe = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                                   env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(probe.returncode, 128)
+            self.assertIn("dubious ownership", probe.stderr)
+            result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=10)
+            # The fixture exits before wheel installation: only the nested SCM calls run.
+            self.assertEqual(result.returncode, 86, result.stdout+result.stderr)
+            self.assertIn("SCM_NESTED_GIT_OK", result.stdout)
+            entries = subprocess.check_output(["git", "config", "--global", "--get-all", "safe.directory"],
+                                              env=env, text=True).splitlines()
+            self.assertEqual(entries, [str(root.resolve())])
+            other = Path(temp)/"other-checkout"
+            subprocess.run(["git", "init", "-q", str(other)], check=True)
+            probe = subprocess.run(["git", "-C", str(other), "status", "--porcelain"],
+                                   env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(probe.returncode, 128)
 
 
 if __name__ == "__main__":
