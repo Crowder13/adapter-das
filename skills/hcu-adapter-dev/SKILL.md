@@ -322,6 +322,12 @@ CI 宿主标签只选择额外 HCU 车道，不排除公共检查：`sglang`/`ci
 标签事件核对 `github.event.action`，不能把 `labeled` 当作 event_name；不同标签
 的 concurrency 组隔离。完整触发矩阵与一次触发语义见 `docs/ci.md`。
 
+vLLM L1.5 / L2 入口见 `docs/frameworks/vllm-ci-gates.md`。上游测试树只能提供
+tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、来源及测试
+指纹。空选择、漂移、超时和非预期 skip 不得报 PASS。L2 使用本次拥有的
+`vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
+不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
+
 | 你要做的事 | 先读 |
 |---|---|
 | 新增/修改一个算子垫片或影子库 | `references/shadow-matrix.md` |
