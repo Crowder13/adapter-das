@@ -5,6 +5,14 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter
+Worker 在 `init_device` 前按 `enable_sleep_mode` 自动安装，覆盖默认 uni/mp
+worker。安装必须早于官方 allocator singleton 创建，保留其类、getter 和原生
+VMM 扩展。全部主机备份完成后才能解除任何 GPU 映射；恢复使用有上限的 pinned
+staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的分配。修改须覆盖
+原版 Core、spawn worker、大分配数值、备份/传输失败重试、选择性唤醒和整模型
+休眠前后生成。原生 map/unmap 失败不属于可恢复的数据传输失败。
+
 不修改 sglang 官方代码，让社区版 sglang 直接跑在海光 HCU（HCU/DTK/HIP）上。
 本仓库的价值主张：**上游 import 什么算子名，我们就提供什么算子名，内部可
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
