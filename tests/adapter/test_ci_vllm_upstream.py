@@ -156,7 +156,34 @@ class UpstreamGateTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     observed = json.loads(report.read_text())
+                    self.assertEqual(observed["exitstatus"], result.returncode)
                     self.assertEqual(gate.evaluate(observed["collected"], observed, 0)["verdict"], "PASS")
+
+    def test_origin_mismatch_reports_the_final_process_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            package = root / "vllm"
+            package.mkdir()
+            origin = package / "__init__.py"
+            origin.write_text("", encoding="utf-8")
+            (package / "plugins.py").write_text("def load_general_plugins(): pass\n", encoding="utf-8")
+            (root / "test_native.py").write_text("def test_native(): pass\n", encoding="utf-8")
+            report = root / "report.json"
+            env = {**os.environ, "HCU_ADAPTER_HOST": "none", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                   "PYTHONPATH": os.pathsep.join((str(gate.ROOT), str(root))), "PYTEST_ADDOPTS": ""}
+            result = subprocess.run(
+                [sys.executable, "-m", "pytest", "--rootdir=" + str(root), "-p",
+                 "tools.vllm_gate_pytest", "--hcu-report=" + str(report),
+                 "--hcu-core-origin=" + str(root / "another-install" / "__init__.py"),
+                 "-q", str(root / "test_native.py")],
+                cwd=root, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            observed = json.loads(report.read_text())
+            self.assertEqual(observed["core_origin"], str(origin.resolve()))
+            self.assertEqual(list(observed["results"].values()), ["PASS"])
+            self.assertTrue(any("Core origin mismatch" in error for error in observed["errors"]))
+            self.assertEqual(gate.evaluate(observed["collected"], observed, result.returncode)["verdict"], "FAIL")
+            self.assertEqual(observed["exitstatus"], result.returncode)
 
     def test_upstream_environment_keeps_selected_hip_and_cuda_masks_consistent(self):
         for selected in ("2", ""):

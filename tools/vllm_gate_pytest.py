@@ -54,7 +54,7 @@ def pytest_runtest_logreport(report):
 
 def pytest_sessionfinish(session, exitstatus):
     value = session.config._hcu_gate_report
-    value.update(results=_results, errors=list(_collection_errors), exitstatus=int(exitstatus))
+    value.update(results=_results, errors=list(_collection_errors))
     core = sys.modules.get("vllm")
     actual = str(Path(core.__file__).resolve()) if core and core.__file__ else None
     expected = session.config.getoption("--hcu-core-origin")
@@ -62,6 +62,7 @@ def pytest_sessionfinish(session, exitstatus):
     if expected and actual != expected:
         value["errors"].append(f"Core origin mismatch: {actual!r} != {expected!r}")
         session.exitstatus = 1
+    value["exitstatus"] = int(session.exitstatus)
     path = Path(session.config.getoption("--hcu-report"))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
