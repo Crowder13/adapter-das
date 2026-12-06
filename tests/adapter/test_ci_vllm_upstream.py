@@ -124,6 +124,40 @@ class UpstreamGateTests(unittest.TestCase):
                 isolated = {"collected": [node], "results": {node: observed["results"][node]}}
                 self.assertEqual(gate.evaluate([node], isolated, 0)["verdict"], "FAIL")
 
+    def test_real_pytest_initializes_general_plugins_before_upstream_fixtures(self):
+        for broken in (False, True):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                package = root / "vllm"
+                package.mkdir()
+                origin = package / "__init__.py"
+                origin.write_text("activated = False\n", encoding="utf-8")
+                plugin = ("raise RuntimeError('bootstrap refused')\n" if broken else
+                          "vllm.activated = True\n")
+                (package / "plugins.py").write_text(
+                    "import vllm\ndef load_general_plugins():\n    " + plugin,
+                    encoding="utf-8")
+                (root / "conftest.py").write_text(
+                    "import pytest, vllm\n@pytest.fixture(autouse=True)\n"
+                    "def default_config():\n    assert vllm.activated, 'runtime not activated'\n",
+                    encoding="utf-8")
+                (root / "test_native.py").write_text("def test_native(): pass\n", encoding="utf-8")
+                report = root / "report.json"
+                env = {**os.environ, "HCU_ADAPTER_HOST": "none", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                       "PYTHONPATH": os.pathsep.join((str(gate.ROOT), str(root))), "PYTEST_ADDOPTS": ""}
+                result = subprocess.run(
+                    [sys.executable, "-m", "pytest", "--rootdir=" + str(root), "-p",
+                     "tools.vllm_gate_pytest", "--hcu-report=" + str(report),
+                     "--hcu-core-origin=" + str(origin.resolve()), "-q", str(root / "test_native.py")],
+                    cwd=root, env=env, capture_output=True, text=True, timeout=30)
+                if broken:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("bootstrap refused", result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    observed = json.loads(report.read_text())
+                    self.assertEqual(gate.evaluate(observed["collected"], observed, 0)["verdict"], "PASS")
+
     def test_upstream_environment_keeps_selected_hip_and_cuda_masks_consistent(self):
         for selected in ("2", ""):
             with self.subTest(selected=selected), patch.dict(os.environ, {

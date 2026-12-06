@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pytest telemetry only: no changes to upstream selection or test outcomes."""
+"""Public runtime bootstrap and telemetry; preserve upstream test outcomes."""
 import json
 from pathlib import Path
 import sys
@@ -17,6 +17,12 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config._hcu_gate_report = {"collected": [], "results": {}, "errors": []}
+    if config.getoption("--hcu-core-origin"):
+        # Direct component tests do not enter EngineArgs/Worker, which normally
+        # invoke this public hook before any VllmConfig construction.
+        from vllm.plugins import load_general_plugins
+
+        load_general_plugins()
 
 
 def pytest_collection_finish(session):
