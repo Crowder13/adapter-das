@@ -21,6 +21,8 @@ from test_vllm_bridge import _stub_runtime_owners
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     _stub_runtime_owners(monkeypatch)
+    monkeypatch.setattr(helpers.bridge, "detect_hcu",
+                        lambda: helpers.bridge.HcuDetection(True, "gfx936", "CPU lifecycle double"))
     import torch
     assert not torch.cuda.is_initialized()
     envs.disable_envs_cache()
