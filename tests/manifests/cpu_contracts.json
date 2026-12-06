@@ -23,6 +23,7 @@
   "tests/adapter/test_ct_w4a8_native_reference.py",
   "tests/adapter/test_ct_w4a8_reference.py",
   "tests/adapter/test_cuda_clean_scope.py",
+  "tests/adapter/test_cutedsl_router_admission.py",
   "tests/adapter/test_deepep_dispatch_scale.py",
   "tests/adapter/test_deepep_w4a16.py",
   "tests/adapter/test_deepgemm_env.py",
