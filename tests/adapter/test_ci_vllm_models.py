@@ -169,6 +169,31 @@ with open(os.devnull, 'w') as log:
                         unrelated.terminate()
                         unrelated.wait(timeout=5)
 
+    def test_selected_devices_override_both_parent_visibility_masks(self):
+        fake = Path(__file__).parent / "cases/ci_vllm_http_server.py"
+        for tp, devices, expected in ((1, [0, 1, 2, 3], "0"), (2, [3, 5, 7], "3,5")):
+            with self.subTest(tp=tp), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                (root/"weights").mkdir()
+                (root/"weights/config.json").write_text("{}")
+                captured = []
+                def builder(case, path, port, model_name):
+                    return [sys.executable, str(fake), str(port), model_name, "good"]
+                owned_server = suite.OwnedServer
+                def cpu_server(command, log_path, env):
+                    server = owned_server(command, log_path, {**env, "HCU_ADAPTER_HOST": "none"})
+                    captured.append(server.env)
+                    return server
+                with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,1,2,3", "HIP_VISIBLE_DEVICES": "7,6,5,4"}), \
+                        patch.object(suite, "OwnedServer", cpu_server):
+                    result = suite.run_case({"id": "fake", "path": "weights", "tp": tp}, root, root/"out",
+                                            devices=devices, startup_timeout=2, _command_builder=builder)
+                    self.assertEqual(result["verdict"], "PASS", result)
+                    self.assertEqual(captured[0]["HIP_VISIBLE_DEVICES"], expected)
+                    self.assertEqual(captured[0]["CUDA_VISIBLE_DEVICES"], expected)
+                    self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "0,1,2,3")
+                    self.assertEqual(os.environ["HIP_VISIBLE_DEVICES"], "7,6,5,4")
+
 
 if __name__ == "__main__":
     unittest.main()

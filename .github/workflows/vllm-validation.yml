@@ -49,6 +49,7 @@ jobs:
     env:
       HCU_ADAPTER_HOST: none
       HIP_VISIBLE_DEVICES: '0'
+      CUDA_VISIBLE_DEVICES: '0'
       PIP_INDEX_URL: ${{ inputs.pip-index-url || vars.PIP_INDEX_URL }}
       PIP_TRUSTED_HOST: ${{ inputs.pip-trusted-host || vars.PIP_TRUSTED_HOST }}
     outputs:

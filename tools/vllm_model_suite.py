@@ -151,7 +151,8 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         command = _command_builder(case, path, port, name)
         result.update(command=command, model_path=str(path), devices=devices[:case["tp"]], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
-        env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, devices[:case["tp"]])), "HCU_ADAPTER_HOST": "vllm",
+        visibility = ",".join(map(str, devices[:case["tp"]]))
+        env = {"HIP_VISIBLE_DEVICES": visibility, "CUDA_VISIBLE_DEVICES": visibility, "HCU_ADAPTER_HOST": "vllm",
                "VLLM_ENGINE_READY_TIMEOUT_S": str(startup_timeout), "HF_HUB_OFFLINE": "1"}
         base = f"http://127.0.0.1:{port}"
         with OwnedServer(command, output/"server.log", env) as server:

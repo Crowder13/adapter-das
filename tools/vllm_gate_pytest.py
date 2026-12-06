@@ -35,7 +35,7 @@ _results = {}
 def pytest_runtest_logreport(report):
     if report.failed:
         outcome = "FAIL"
-    elif getattr(report, "wasxfail", False):
+    elif hasattr(report, "wasxfail"):
         outcome = "XFAIL"
     elif report.skipped:
         outcome = "SKIP"

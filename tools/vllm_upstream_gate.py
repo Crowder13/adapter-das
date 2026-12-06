@@ -143,6 +143,14 @@ print(json.dumps(dict(packages=rows, core_origin=str(origin),
         raise GateError("invalid runtime inventory") from exc
 
 
+def execution_environment(view):
+    env = {**os.environ, "HCU_ADAPTER_HOST": "vllm", "VLLM_PLUGINS": "hcu_adapter",
+           "PYTHONPATH": os.pathsep.join((str(ROOT), str(view))), "PYTEST_ADDOPTS": ""}
+    if "HIP_VISIBLE_DEVICES" in env:
+        env["CUDA_VISIBLE_DEVICES"] = env["HIP_VISIBLE_DEVICES"]
+    return env
+
+
 def run(data, upstream, output, *, collect_only=False):
     validate_manifest(data)
     upstream, output = Path(upstream).resolve(), Path(output).resolve()
@@ -154,8 +162,7 @@ def run(data, upstream, output, *, collect_only=False):
             view = Path(temporary)
             # Expose fixtures without exposing upstream/vllm on sys.path.
             (view / "tests").symlink_to(upstream / "tests", target_is_directory=True)
-            env = {**os.environ, "HCU_ADAPTER_HOST": "vllm", "VLLM_PLUGINS": "hcu_adapter",
-                   "PYTHONPATH": os.pathsep.join((str(ROOT), str(view))), "PYTEST_ADDOPTS": ""}
+            env = execution_environment(view)
             inventory = runtime_inventory(data["version"], env, output)
             summary["runtime"] = inventory
             summary["upstream_commit"] = data["commit"]

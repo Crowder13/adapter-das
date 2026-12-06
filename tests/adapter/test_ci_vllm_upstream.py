@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tools import vllm_upstream_gate as gate
 
@@ -99,6 +100,39 @@ class UpstreamGateTests(unittest.TestCase):
             observed = json.loads(report.read_text())
             self.assertEqual(set(observed["results"].values()), {"PASS", "FAIL", "SKIP", "XFAIL"})
             self.assertEqual(gate.evaluate(observed["collected"], observed, result.returncode)["verdict"], "FAIL")
+
+    def test_reasonless_xpass_is_not_a_passing_gate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root/"test_xpass.py").write_text(
+                "import pytest\ndef test_normal(): pass\n"
+                "@pytest.mark.xfail(strict=False)\ndef test_no_reason(): pass\n"
+                "@pytest.mark.xfail(reason='known', strict=False)\ndef test_with_reason(): pass\n", encoding="utf-8")
+            report = root/"report.json"
+            env = {**os.environ, "HCU_ADAPTER_HOST": "none", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+                   "PYTHONPATH": str(gate.ROOT), "PYTEST_ADDOPTS": ""}
+            result = subprocess.run([sys.executable, "-m", "pytest", "--rootdir="+str(root), "-p",
+                                     "tools.vllm_gate_pytest", "--hcu-report="+str(report), "-q", str(root/"test_xpass.py")],
+                                    cwd=root, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            self.assertIn("2 xpassed", result.stdout)
+            observed = json.loads(report.read_text())
+            self.assertEqual(observed["results"]["test_xpass.py::test_normal"], "PASS")
+            for name in ("test_no_reason", "test_with_reason"):
+                node = "test_xpass.py::" + name
+                self.assertNotEqual(observed["results"][node], "PASS")
+                isolated = {"collected": [node], "results": {node: observed["results"][node]}}
+                self.assertEqual(gate.evaluate([node], isolated, 0)["verdict"], "FAIL")
+
+    def test_upstream_environment_keeps_selected_hip_and_cuda_masks_consistent(self):
+        for selected in ("2", ""):
+            with self.subTest(selected=selected), patch.dict(os.environ, {
+                "HIP_VISIBLE_DEVICES": selected, "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+            }):
+                env = gate.execution_environment(Path("/test-view"))
+                self.assertEqual(env["HIP_VISIBLE_DEVICES"], selected)
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], selected)
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "0,1,2,3")
 
 
 if __name__ == "__main__":
