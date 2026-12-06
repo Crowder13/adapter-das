@@ -5,6 +5,8 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
+
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter
 Worker 在 `init_device` 前按 `enable_sleep_mode` 自动安装，覆盖默认 uni/mp
 worker。安装必须早于官方 allocator singleton 创建，保留其类、getter 和原生
@@ -321,6 +323,12 @@ CI 宿主标签只选择额外 HCU 车道，不排除公共检查：`sglang`/`ci
 公共 CPU workflow 同时保留 common/bootstrap/lifecycle 契约，HOSTnone 并隐藏设备。
 标签事件核对 `github.event.action`，不能把 `labeled` 当作 event_name；不同标签
 的 concurrency 组隔离。完整触发矩阵与一次触发语义见 `docs/ci.md`。
+
+vLLM L1.5 / L2 入口见 `docs/frameworks/vllm-ci-gates.md`。上游测试树只能提供
+tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、来源及测试
+指纹。空选择、漂移、超时和非预期 skip 不得报 PASS。L2 使用本次拥有的
+`vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
+不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
 
 | 你要做的事 | 先读 |
 |---|---|

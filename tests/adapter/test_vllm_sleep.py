@@ -3,14 +3,29 @@
 """Exercise sleep bookkeeping with a CPU double for ROCm VMM and DMA."""
 
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 import pytest
 
 pytest.importorskip("vllm")
 
-from vllm.device_allocator import cumem, get_mem_allocator_instance
+from vllm.distributed.device_communicators import cuda_wrapper
+
+# This file tests Python sleep bookkeeping, with VMM and DMA doubles below.
+# Core constructs its runtime wrapper while importing cumem; keep that import
+# inside the same CPU boundary without changing the production HIP resolver.
+# cumem retains this runtime double in this fresh, per-file pytest process;
+# the official constructor is restored immediately after import. Runtime ABI
+# admission is covered separately by test_vllm_runtime_abi and real serving.
+_runtime_constructor = cuda_wrapper.CudaRTLibrary
+with patch.object(cuda_wrapper, "CudaRTLibrary", return_value=NS()):
+    from vllm.device_allocator import cumem, get_mem_allocator_instance
 
 from hcu_adapter.bridges import vllm_sleep as bridge
+
+
+def test_import_restores_official_runtime_constructor():
+    assert cuda_wrapper.CudaRTLibrary is _runtime_constructor
 
 
 class RocmMemory:
