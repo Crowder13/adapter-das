@@ -19,12 +19,17 @@ This matters because hipBLASLt stores split-K synchronization flags in its
 handle, even for algorithms requesting zero caller workspace.
 
 HIP graph user objects retain captured handles across graph instantiation,
-pending launches and capturing-thread exit. Their callbacks enqueue cleanup;
-the next eager call on the owning device destroys retired handles outside
-capture. Graph replay always reads the current inputs and scales. The cache
+pending launches and capturing-thread exit. Their callbacks return completed
+handles to a device-local warm pool for subsequent eager preparation, without
+HIP calls. The pool retains peak handle capacity until process shutdown; dispatch
+does not destroy retired handles, because vendor destruction can synchronize
+unrelated streams. Graph replay always reads the current inputs and scales. The cache
 admits four explicit eager streams and 128 live captured handles per device and
-host thread; an event-confirmed completed eager slot can be recycled while its
-graphs remain live. Default streams remain available. Cold captures and captures
+host thread; an event-confirmed completed eager slot can be re-keyed, retaining
+its handles and descriptors while its graphs remain live. Failure to allocate
+optional capture spares with `HIPBLAS_STATUS_ALLOC_FAILED` preserves the prepared
+eager GEMM and partial reserve; other vendor/HIP errors still propagate. Default
+streams remain available. Cold captures and captures
 exceeding the budget use the official provider without allocating HIP resources
 or querying algorithms during capture. Each graph handle adds the vendor's
 handle allocation to device memory; it does not change the service's graph

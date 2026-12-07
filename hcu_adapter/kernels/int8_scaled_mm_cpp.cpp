@@ -18,8 +18,13 @@
 #include <unistd.h>
 
 namespace {
+struct BlasError : std::runtime_error {
+    hipblasStatus_t status;
+    explicit BlasError(hipblasStatus_t value)
+        : std::runtime_error("hipBLASLt failure"),status(value) {}
+};
 void check(hipblasStatus_t status) {
-    if(status!=HIPBLAS_STATUS_SUCCESS)throw std::runtime_error("hipBLASLt failure");
+    if(status!=HIPBLAS_STATUS_SUCCESS)throw BlasError(status);
 }
 void hip_check(hipError_t status) {
     if(status!=hipSuccess)throw std::runtime_error("HIP failure");
@@ -39,10 +44,11 @@ struct Handle {
     ~Handle() {if(value)hipblasLtDestroy(value);}
 };
 
-// HIP user-object destructors cannot call HIP. Defer handle destruction until
-// an eager call on its device; the graph/exec (including pending launches) owns
-// the reference until HIP invokes this callback. Keep the host queue alive at
-// shutdown, when HIP may still invoke callbacks from its own threads.
+// HIP user-object destructors cannot call HIP. Return completed graph handles
+// to a device-local warm pool instead: hipblasLtDestroy may synchronize the
+// whole device, even when this handle's launches have completed. The graph/exec
+// retains ownership until HIP invokes the callback. Keep the host pool alive
+// through shutdown, when HIP may still invoke callbacks from its own threads.
 struct RetiredHandle {int device;Handle* handle;};
 struct RetiredHandles {std::mutex mutex;std::vector<RetiredHandle> values;};
 RetiredHandles& retired_handles() {static auto* queue=new RetiredHandles;return *queue;}
@@ -53,18 +59,18 @@ void retire_graph_handle(void* raw) {
     queue.values.push_back(*item);
     delete item;
 }
-void collect_graph_handles(int device) {
-    std::vector<Handle*> handles;
+std::unique_ptr<Handle> take_retired_handle(int device) {
     auto& queue=retired_handles();
-    {
-        std::lock_guard<std::mutex> lock(queue.mutex);
-        auto& values=queue.values;
-        for(auto entry=values.begin();entry!=values.end();) {
-            if(entry->device==device) {handles.push_back(entry->handle);entry=values.erase(entry);}
-            else ++entry;
+    std::lock_guard<std::mutex> lock(queue.mutex);
+    auto& values=queue.values;
+    for(auto entry=values.begin();entry!=values.end();++entry) {
+        if(entry->device==device) {
+            std::unique_ptr<Handle> result(entry->handle);
+            values.erase(entry);
+            return result;
         }
     }
-    for(auto* handle:handles)delete handle;
+    return nullptr;
 }
 void save_plan(const std::string& filename,const std::string& solution) {
     // Tuning threads may concurrently publish the same geometry. Each writes
@@ -258,7 +264,7 @@ int capture_count(int device) {
 }
 
 // The graph keeps a shared host token. The token's deleter only queues the
-// HIP resource for later collection, never calls HIP from a callback.
+// HIP resource for later reuse, never calls HIP from a callback.
 void release_capture_token(void* raw) {
     delete static_cast<std::shared_ptr<CaptureHandle>*>(raw);
 }
@@ -280,7 +286,7 @@ Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
     }
     auto& spare=donor->second.capture_spares.back();
     // Construct host bookkeeping before transferring the spare. On failure,
-    // its deleter defers HIP destruction even while the stream is capturing.
+    // its deleter returns the handle to the warm pool without any HIP calls.
     auto retired=std::make_unique<RetiredHandle>(RetiredHandle{device,nullptr});
     auto value=std::make_unique<CaptureHandle>(CaptureHandle{spare.get()});
     auto* item=retired.release();spare.release();donor->second.capture_spares.pop_back();
@@ -303,7 +309,8 @@ Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
 // after its last submitted GEMM has completed; the stream itself may already
 // be destroyed, so query our event rather than a potentially recycled pointer.
 thread_local unsigned long long use_sequence=0;
-bool can_admit_explicit_stream(int device) {
+auto admit_explicit_stream(const StreamKey& stream_id) {
+    const int device=std::get<0>(stream_id);
     int count=0;
     auto oldest=streams.end();
     for(auto plan=streams.lower_bound({device,true,0});
@@ -315,10 +322,13 @@ bool can_admit_explicit_stream(int device) {
         hip_check(status);
         if(oldest==streams.end() || value.last_used<oldest->second.last_used)oldest=plan;
     }
-    if(count<max_explicit_streams)return true;
-    if(oldest==streams.end())return false;
-    streams.erase(oldest);
-    return true;
+    if(count<max_explicit_streams)return streams.try_emplace(stream_id).first;
+    if(oldest==streams.end())return streams.end();
+    // Re-key the completed slot, retaining descriptors, main handle and spare
+    // handles. Destroy/recreate here could wait for unrelated busy streams.
+    auto slot=streams.extract(oldest);
+    slot.key()=stream_id;
+    return streams.insert(std::move(slot)).position;
 }
 
 StreamKey stream_key(int device,hipStream_t stream) {
@@ -343,7 +353,7 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(capture_status==hipStreamCaptureStatusInvalidated)return 0;
         const bool capturing=capture_status==hipStreamCaptureStatusActive;
         if(capturing ? allow_tune!=0 : allow_tune==0)return 0;
-        if(!capturing) {collect_graph_handles(device);prune_captures();}
+        if(!capturing)prune_captures();
         const auto stream_id=stream_key(device,stream);
         auto plans=streams.find(stream_id);
         const auto key=std::make_tuple(m,n,k);
@@ -374,8 +384,9 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(plans==streams.end()) {
             // Keep the default streams available even after exhausting the
             // explicit-stream budget. Cached handles may still be in flight.
-            if(std::get<1>(stream_id) && !can_admit_explicit_stream(device))return 0;
-            plans=streams.try_emplace(stream_id).first;
+            plans=std::get<1>(stream_id) ? admit_explicit_stream(stream_id)
+                                       : streams.try_emplace(stream_id).first;
+            if(plans==streams.end())return 0;
         }
         auto& cache=plans->second.shapes;
         auto entry=cache.find(key);
@@ -394,8 +405,19 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(allow_tune==1) {
             auto& spares=plans->second.capture_spares;
             while(spares.size()<capture_spares_per_stream
-                    && capture_count(device)+spares.size()<max_capture_handles)
-                spares.push_back(std::make_unique<Handle>());
+                    && capture_count(device)+spares.size()<max_capture_handles) {
+                try {
+                    auto spare=take_retired_handle(device);
+                    if(!spare)spare=std::make_unique<Handle>();
+                    spares.push_back(std::move(spare));
+                } catch(const BlasError& error) {
+                    // Spare capacity is optional. A recoverable create OOM
+                    // must not fail this already-admitted eager GEMM. Keep
+                    // partial reserves; other errors remain execution errors.
+                    if(error.status!=HIPBLAS_STATUS_ALLOC_FAILED)throw;
+                    break;
+                }
+            }
         }
         state.run(state.handle,state.algo,a,w,out,stream);
         // Only explicit eager streams participate in LRU eviction. Default

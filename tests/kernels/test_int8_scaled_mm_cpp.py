@@ -3,7 +3,10 @@
 """Vendor algorithm changes preserve integer math, tails, and graph input ownership."""
 import subprocess
 import sys
+import ctypes
+import os
 from functools import lru_cache
+from pathlib import Path
 
 import pytest
 import torch
@@ -52,6 +55,166 @@ def _run_with_fresh_stream_cache(check):
          __file__, check.__name__],
         check=True, timeout=180,
     )
+
+
+@pytest.fixture(scope='module')
+def handle_fault_shim(tmp_path_factory):
+    path = tmp_path_factory.mktemp('int8-handle-faults') / 'shim.so'
+    source = Path(__file__).with_name('int8_handle_fault_shim.cpp')
+    result = subprocess.run(['g++', '-std=c++17', '-shared', '-fPIC',
+                             '-D__HIP_PLATFORM_AMD__', '-I/opt/dtk/include',
+                             str(source), '-ldl', '-o', str(path)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    assert result.returncode == 0, result.stdout.decode(errors='replace')
+    return path
+
+
+def _run_with_handle_faults(check, shim, *args):
+    preload = str(shim)
+    if os.environ.get('LD_PRELOAD'):
+        preload += ':' + os.environ['LD_PRELOAD']
+    subprocess.run([sys.executable, '-c',
+                    'import runpy,sys; runpy.run_path(sys.argv[1])[sys.argv[2]](*map(int,sys.argv[3:]))',
+                    __file__, check.__name__, *map(str, args)],
+                   env=dict(os.environ, LD_PRELOAD=preload), check=True, timeout=180)
+
+
+@pytest.mark.parametrize('fail_from', [2, 4])
+def test_optional_spare_allocation_failure_preserves_eager(handle_fault_shim, fail_from):
+    _run_with_handle_faults(_check_optional_spare_oom, handle_fault_shim, fail_from)
+
+
+@torch.inference_mode()
+def _check_optional_spare_oom(fail_from):
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    values = _inputs(29, 160, 240)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    shim = ctypes.CDLL(None)
+    shim.int8_test_reset()
+    os.environ.update(INT8_TEST_LT_FAIL_FROM=str(fail_from), INT8_TEST_LT_FAILURE='alloc')
+    with torch.cuda.stream(stream):
+        output = try_scaled_mm(*values)
+    assert output is not None
+    stream.synchronize()
+    _independent(output, *values)
+    assert shim.int8_test_creates() == fail_from
+    # A partial reserve remains usable; exhausted reserve falls back in capture.
+    captures = []
+    for _ in range(fail_from - 2):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = try_scaled_mm(*values)
+        assert captured is not None
+        captures.append((graph, captured))
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert try_scaled_mm(*values) is None
+    for graph, captured in captures:
+        graph.replay()
+        _independent(captured, *values)
+    with torch.cuda.stream(stream):
+        again = try_scaled_mm(*values)
+    assert again is not None
+    stream.synchronize()
+    _independent(again, *values)
+
+
+def test_nonallocation_spare_failure_still_propagates(handle_fault_shim):
+    _run_with_handle_faults(_check_spare_internal_error, handle_fault_shim)
+
+
+@torch.inference_mode()
+def _check_spare_internal_error():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    values = _inputs(29, 160, 240)
+    shim = ctypes.CDLL(None)
+    shim.int8_test_reset()
+    os.environ.update(INT8_TEST_LT_FAIL_FROM='2', INT8_TEST_LT_FAILURE='internal')
+    with pytest.raises(RuntimeError, match='execution failed'):
+        try_scaled_mm(*values)
+
+
+def test_fifth_stream_reuses_handles_without_waiting_for_unrelated_work(handle_fault_shim):
+    _run_with_handle_faults(_check_completed_slot_no_destroy, handle_fault_shim)
+
+
+@torch.inference_mode()
+def _check_completed_slot_no_destroy():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    values = _inputs(29, 160, 240)
+    streams = [torch.cuda.Stream() for _ in range(5)]
+    for stream in streams[:4]:
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*values) is not None
+        stream.synchronize()
+    # Warm the allocator on stream 5 without creating a provider cache entry.
+    with torch.cuda.stream(streams[4]):
+        temporary = torch.empty((29, 160), device='cuda', dtype=torch.bfloat16)
+    streams[4].synchronize()
+    del temporary
+    unrelated = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    with torch.cuda.stream(unrelated):
+        torch.cuda._sleep(2_000_000_000)
+    assert not unrelated.query()
+    shim = ctypes.CDLL(None)
+    shim.int8_test_reset()
+    with torch.cuda.stream(streams[4]):
+        output = try_scaled_mm(*values)
+    assert output is not None
+    assert shim.int8_test_creates() == shim.int8_test_destroys() == 0
+    assert not unrelated.query(), 'admission synchronized unrelated work'
+    streams[4].synchronize()
+    _independent(output, *values)
+    unrelated.synchronize()
+
+
+def test_retired_graph_handles_are_reused_without_destroy(handle_fault_shim):
+    _run_with_handle_faults(_check_retired_handle_reuse, handle_fault_shim)
+
+
+@torch.inference_mode()
+def _check_retired_handle_reuse():
+    import gc
+    import time
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    values = _inputs(29, 160, 240)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    shim = ctypes.CDLL(None)
+    shim.int8_test_reset()
+    with torch.cuda.stream(stream):
+        assert try_scaled_mm(*values) is not None
+    stream.synchronize()
+    graphs = []
+    for _ in range(4):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            assert try_scaled_mm(*values) is not None
+        graphs.append(graph)
+    assert shim.int8_test_creates() == 5
+    for graph in graphs:
+        graph.reset()
+    graphs.clear()
+    gc.collect()
+    torch.cuda.synchronize()
+    os.environ.update(INT8_TEST_LT_FAIL_FROM='6', INT8_TEST_LT_FAILURE='alloc')
+    deadline = time.monotonic() + 5
+    while True:
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*values) is not None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            output = try_scaled_mm(*values)
+        if output is not None:
+            break
+        graph.reset()
+        assert time.monotonic() < deadline, 'completed handles were not reusable'
+        time.sleep(.01)
+    assert shim.int8_test_destroys() == 0
+    graph.replay()
+    _independent(output, *values)
 
 
 @torch.inference_mode()
