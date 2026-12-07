@@ -20,6 +20,12 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
+
 ## 黄金法则（历史 bug 换来的，违反必踩坑）
 
 当前 SGLang 迭代（2026-11-03 用户要求）：社区源码文件不改写；
