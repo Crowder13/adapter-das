@@ -25,7 +25,9 @@ HIP calls. The pool retains peak handle capacity until process shutdown; dispatc
 does not destroy retired handles, because vendor destruction can synchronize
 unrelated streams. Graph replay always reads the current inputs and scales. The cache
 admits four explicit eager streams and 128 live captured handles per device and
-host thread; an event-confirmed completed eager slot can be re-keyed, retaining
+host thread. Capture budget checks prune expired host weak references, so a new
+capture with an available prewarmed spare can be admitted after graph retirement
+without an intervening eager call. An event-confirmed completed eager slot can be re-keyed, retaining
 its handles and descriptors while its graphs remain live. Failure to allocate
 optional capture spares with `HIPBLAS_STATUS_ALLOC_FAILED` preserves the prepared
 eager GEMM and partial reserve; other vendor/HIP errors still propagate. Default

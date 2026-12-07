@@ -391,7 +391,7 @@ def _check_cold_auxiliary_capture():
                 _independent(output,*args)
 
 
-def test_graph_handle_budget_and_release():
+def test_graph_handle_budget_and_release_without_intervening_eager():
     _run_with_fresh_stream_cache(_check_graph_handle_budget)
 
 
@@ -402,6 +402,14 @@ def _check_graph_handle_budget():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
     args = _inputs(29, 160, 240)
     stream = torch.cuda.Stream()
+    # Leave a prewarmed donor reserve available even when all 128 live graph
+    # handles exhaust the budget. Re-admission must not rely on another eager
+    # call to prune expired graph records or refill this reserve.
+    reserve = torch.cuda.Stream()
+    reserve.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(reserve):
+        assert try_scaled_mm(*args) is not None
+    reserve.synchronize()
     graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(128)]
     with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
         assert try_scaled_mm(*args) is None
@@ -413,8 +421,6 @@ def _check_graph_handle_budget():
     # HIP may finish user-object callbacks asynchronously after reset().
     deadline = time.monotonic() + 5
     while True:
-        with torch.cuda.stream(stream):
-            assert try_scaled_mm(*args) is not None
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             output = try_scaled_mm(*args)

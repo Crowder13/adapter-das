@@ -258,6 +258,10 @@ void prune_captures() {
     }
 }
 int capture_count(int device) {
+    // HIP callbacks can retire graphs without another eager call on this
+    // thread. Reclaim only host-side weak records before checking the budget;
+    // no HIP resources are allocated or destroyed, including during capture.
+    prune_captures();
     int count=0;
     for(const auto& entry:captures)if(std::get<0>(entry.first)==device)++count;
     return count;
@@ -274,7 +278,8 @@ Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
     auto entry=captures.find(key);
     if(entry!=captures.end()) {
         auto token=entry->second.lock();
-        return token ? token->handle : nullptr;
+        if(token)return token->handle;
+        captures.erase(entry);
     }
     if(capture_count(device)>=max_capture_handles)return nullptr;
     auto donor=streams.find(stream_id);
