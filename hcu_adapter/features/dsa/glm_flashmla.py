@@ -57,7 +57,7 @@ def configure(config, architecture):
         or parallel.decode_context_parallel_size != 1
         or parallel.data_parallel_size != 1
     ):
-        raise ValueError("GLM FLASHMLA_SPARSE requires plain TP with no speculative decoding or HiSparse")
+        raise ValueError("GLM FLASHMLA_SPARSE requires PCP=1, DCP=1, DP=1 and no HiSparse")
 
     speculative = config.speculative_config
     if speculative is not None and (
