@@ -398,8 +398,13 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
                 spares.push_back(std::make_unique<Handle>());
         }
         state.run(state.handle,state.algo,a,w,out,stream);
-        hip_check(hipEventRecord(plans->second.completed,stream));
-        plans->second.last_used=++use_sequence;
+        // Only explicit eager streams participate in LRU eviction. Default
+        // streams retain their handles, so recording a completion event after
+        // every prefill GEMM on them only adds an unnecessary HIP submission.
+        if(std::get<1>(stream_id)) {
+            hip_check(hipEventRecord(plans->second.completed,stream));
+            plans->second.last_used=++use_sequence;
+        }
         return 1;
     } catch(...) {return -1;}
 }

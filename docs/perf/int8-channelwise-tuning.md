@@ -10,9 +10,11 @@ Serving does not time algorithms. On its first eager call for a shape it reads
 a previously tuned solution name or uses the vendor's default heuristic.
 An unseen shape during graph capture uses the official provider; a subsequent
 eager call can prepare it. Eager handles and descriptors are private to each
-device, host thread and stream. Warmup on the capture stream also reserves a
-separate handle before capture starts. Each capture stream transfers its spare
-to the capturing graph; another graph or eager call never reuses that handle.
+device, host thread and stream. Eager warmup reserves up to four spare handles
+per stream before capture starts. Capture can reuse a shape warmed on any
+stream of the same device and host thread, including when capture introduces
+an auxiliary stream that warmup did not use. Each graph and capture stream
+receives its own spare; another graph or eager call never reuses that handle.
 This matters because hipBLASLt stores split-K synchronization flags in its
 handle, even for algorithms requesting zero caller workspace.
 
@@ -20,8 +22,9 @@ HIP graph user objects retain captured handles across graph instantiation,
 pending launches and capturing-thread exit. Their callbacks enqueue cleanup;
 the next eager call on the owning device destroys retired handles outside
 capture. Graph replay always reads the current inputs and scales. The cache
-admits four explicit eager streams and 32 live captured handles per device and
-host thread; default streams remain available. Cold captures and captures
+admits four explicit eager streams and 128 live captured handles per device and
+host thread; an event-confirmed completed eager slot can be recycled while its
+graphs remain live. Default streams remain available. Cold captures and captures
 exceeding the budget use the official provider without allocating HIP resources
 or querying algorithms during capture. Each graph handle adds the vendor's
 handle allocation to device memory; it does not change the service's graph

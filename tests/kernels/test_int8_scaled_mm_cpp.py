@@ -66,7 +66,8 @@ def test_continuous_rows_and_odd_matrix_tails():
         _independent(out,*args)
 
 
-@pytest.mark.parametrize('m,n,k',[(7,192,256),(65,1024,512),(129,3073,513),(513,257,131)])
+@pytest.mark.parametrize('m,n,k',[(7,192,256),(65,1024,512),(129,3073,513),
+                                (513,257,131),(4096,257,131)])
 @torch.inference_mode()
 def test_graph_replay_reads_changed_inputs(m,n,k):
     a,w,sa,sw=_inputs(m,n,k)
