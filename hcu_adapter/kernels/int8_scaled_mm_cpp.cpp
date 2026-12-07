@@ -224,9 +224,9 @@ struct State {
 struct StreamPlans {
     Handle handle;
     std::map<std::tuple<int,int,int>,std::unique_ptr<State>> shapes;
-    // Warmup prepares one spare outside capture. Its ownership is transferred
-    // to the first graph using it, and subsequent warmups prepare a new spare.
-    std::unique_ptr<Handle> capture_spare;
+    // Runtime capture may fork auxiliary streams that eager warmup never uses.
+    // Prepare a bounded reserve outside capture for independently owned handles.
+    std::vector<std::unique_ptr<Handle>> capture_spares;
     hipEvent_t completed=nullptr;
     unsigned long long last_used=0;
     StreamPlans() {hip_check(hipEventCreateWithFlags(&completed,hipEventDisableTiming));}
@@ -235,7 +235,9 @@ struct StreamPlans {
 using StreamKey=std::tuple<int,bool,unsigned long long>;
 thread_local std::map<StreamKey,StreamPlans> streams;
 constexpr int max_explicit_streams=4;
-constexpr int max_capture_handles=32;
+constexpr int capture_spares_per_stream=4;
+// V2 target banks and draft managers retain several multi-stream graphs each.
+constexpr int max_capture_handles=128;
 
 // Weak ownership here is essential: thread exit must not destroy a handle
 // that a live graph can replay on another thread or stream.
@@ -261,19 +263,27 @@ void release_capture_token(void* raw) {
     delete static_cast<std::shared_ptr<CaptureHandle>*>(raw);
 }
 Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
-                       const StreamKey& stream_id,StreamPlans& plans) {
+                       const StreamKey& stream_id) {
     const CaptureKey key{device,id,stream_id};
     auto entry=captures.find(key);
     if(entry!=captures.end()) {
         auto token=entry->second.lock();
         return token ? token->handle : nullptr;
     }
-    if(!plans.capture_spare || capture_count(device)>=max_capture_handles)return nullptr;
+    if(capture_count(device)>=max_capture_handles)return nullptr;
+    auto donor=streams.find(stream_id);
+    if(donor==streams.end() || donor->second.capture_spares.empty()) {
+        donor=streams.lower_bound({device,false,0});
+        while(donor!=streams.end() && std::get<0>(donor->first)==device
+                && donor->second.capture_spares.empty())++donor;
+        if(donor==streams.end() || std::get<0>(donor->first)!=device)return nullptr;
+    }
+    auto& spare=donor->second.capture_spares.back();
     // Construct host bookkeeping before transferring the spare. On failure,
     // its deleter defers HIP destruction even while the stream is capturing.
     auto retired=std::make_unique<RetiredHandle>(RetiredHandle{device,nullptr});
-    auto value=std::make_unique<CaptureHandle>(CaptureHandle{plans.capture_spare.get()});
-    auto* item=retired.release();plans.capture_spare.release();
+    auto value=std::make_unique<CaptureHandle>(CaptureHandle{spare.get()});
+    auto* item=retired.release();spare.release();donor->second.capture_spares.pop_back();
     auto token=std::shared_ptr<CaptureHandle>(value.release(),
         [item](CaptureHandle* value) {
             item->handle=value->handle;retire_graph_handle(item);delete value;
@@ -336,28 +346,44 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(!capturing) {collect_graph_handles(device);prune_captures();}
         const auto stream_id=stream_key(device,stream);
         auto plans=streams.find(stream_id);
+        const auto key=std::make_tuple(m,n,k);
+        if(capturing) {
+            // Warmup can run serially while capture forks auxiliary streams.
+            // Reuse host-side descriptors/selection from any warmed stream on
+            // this device; each graph/stream still receives its own handle.
+            State* state=nullptr;
+            auto find_ready=[&](StreamPlans& value) {
+                auto entry=value.shapes.find(key);
+                return entry!=value.shapes.end() && entry->second->ready
+                    && !entry->second->rejected ? entry->second.get() : nullptr;
+            };
+            if(plans!=streams.end())state=find_ready(plans->second);
+            if(!state) {
+                for(auto warmed=streams.lower_bound({device,false,0});
+                    warmed!=streams.end() && std::get<0>(warmed->first)==device;++warmed) {
+                    state=find_ready(warmed->second);
+                    if(state)break;
+                }
+            }
+            if(!state)return 0;
+            auto* owned=capture_handle(device,capture_id,graph,stream_id);
+            if(!owned)return 0;
+            state->scales(sa,sw);
+            state->run(owned->value,state->algo,a,w,out,stream);return 1;
+        }
         if(plans==streams.end()) {
-            if(capturing)return 0;
             // Keep the default streams available even after exhausting the
             // explicit-stream budget. Cached handles may still be in flight.
             if(std::get<1>(stream_id) && !can_admit_explicit_stream(device))return 0;
             plans=streams.try_emplace(stream_id).first;
         }
         auto& cache=plans->second.shapes;
-        auto key=std::make_tuple(m,n,k);
         auto entry=cache.find(key);
         if(entry==cache.end()) {
-            if(capturing)return 0;
             entry=cache.emplace(key,std::make_unique<State>(plans->second.handle.value,m,n,k)).first;
         }
         State& state=*entry->second;state.scales(sa,sw);
         if(state.rejected)return 0;
-        if(capturing) {
-            if(!state.ready)return 0;
-            auto* owned=capture_handle(device,capture_id,graph,stream_id,plans->second);
-            if(!owned)return 0;
-            state.run(owned->value,state.algo,a,w,out,stream);return 1;
-        }
         if(!state.ready || (allow_tune==2 && !state.tuned)) {
             const std::string filename=cache_directory && *cache_directory ?
                 std::string(cache_directory)+"/"+std::to_string(m)+"_"+
@@ -365,9 +391,12 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
             state.tune(a,w,out,stream,filename,allow_tune==2);
             if(!state.ready) {state.rejected=true;return 0;}
         }
-        if(allow_tune==1 && !plans->second.capture_spare
-                && capture_count(device)<max_capture_handles)
-            plans->second.capture_spare=std::make_unique<Handle>();
+        if(allow_tune==1) {
+            auto& spares=plans->second.capture_spares;
+            while(spares.size()<capture_spares_per_stream
+                    && capture_count(device)+spares.size()<max_capture_handles)
+                spares.push_back(std::make_unique<Handle>());
+        }
         state.run(state.handle,state.algo,a,w,out,stream);
         hip_check(hipEventRecord(plans->second.completed,stream));
         plans->second.last_used=++use_sequence;

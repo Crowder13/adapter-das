@@ -90,8 +90,9 @@ def try_scaled_mm(a,w,sa,sw,*,tune=False):
     """a[M,K], w[N,K], FP32 token/channel scales; output BF16 or None.
 
     Shape families are bounded by the vendor tile domain, never by one batch
-    size or request length. Capture uses warmed plans and a graph-owned handle;
-    cold captures and excess streams/graphs use the fallback.
+    size or request length. Capture uses device-warmed plans and separate
+    graph/stream handles, including auxiliary streams absent during warmup.
+    Cold shapes and exhausted handle reserves or budgets use the fallback.
     Pass tune=True only during independent offline tuning; serving reads its
     cached solution or uses the current vendor default without benchmarking.
     """

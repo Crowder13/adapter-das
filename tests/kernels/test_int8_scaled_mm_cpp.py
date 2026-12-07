@@ -182,6 +182,51 @@ def _check_cold_capture():
         assert try_scaled_mm(*cold_args) is None
 
 
+def test_serial_warmup_supports_concurrent_graphs_with_cold_auxiliary_streams():
+    _run_with_fresh_stream_cache(_check_cold_auxiliary_capture)
+
+
+@torch.inference_mode()
+def _check_cold_auxiliary_capture():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    main=torch.cuda.Stream()
+    auxiliaries=[torch.cuda.Stream(),torch.cuda.Stream()]
+    captured=[]
+    for _ in range(2):
+        inputs=[_inputs(29,160,240) for _ in range(3)]
+        main.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(main):
+            for args in inputs:
+                assert try_scaled_mm(*args) is not None
+        # Core's overlap policy enables these auxiliary streams only during
+        # capture. They have no eager cache, and every call shares one warmed
+        # geometry while using different scale/input/output addresses.
+        graph=torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph,stream=main):
+            outputs=[try_scaled_mm(*inputs[0])]
+            for auxiliary,args in zip(auxiliaries,inputs[1:]):
+                auxiliary.wait_stream(main)
+                with torch.cuda.stream(auxiliary):
+                    outputs.append(try_scaled_mm(*args))
+            for auxiliary in auxiliaries:
+                main.wait_stream(auxiliary)
+        assert all(output is not None for output in outputs)
+        captured.append((graph,inputs,outputs))
+    replays=[torch.cuda.Stream(),torch.cuda.Stream()]
+    for _ in range(3):
+        for stream,(graph,inputs,outputs) in zip(replays,captured):
+            for args in inputs:
+                args[0].random_(-8,9)
+                args[2].mul_(.5)
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                graph.replay()
+        for stream,(graph,inputs,outputs) in zip(replays,captured):
+            stream.synchronize()
+            for output,args in zip(outputs,inputs):
+                _independent(output,*args)
+
+
 def test_graph_handle_budget_and_release():
     _run_with_fresh_stream_cache(_check_graph_handle_budget)
 
@@ -193,7 +238,7 @@ def _check_graph_handle_budget():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
     args = _inputs(29, 160, 240)
     stream = torch.cuda.Stream()
-    graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(32)]
+    graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(128)]
     with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
         assert try_scaled_mm(*args) is None
     for graph in graphs:
