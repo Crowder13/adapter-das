@@ -227,6 +227,10 @@ struct StreamPlans {
     // Warmup prepares one spare outside capture. Its ownership is transferred
     // to the first graph using it, and subsequent warmups prepare a new spare.
     std::unique_ptr<Handle> capture_spare;
+    hipEvent_t completed=nullptr;
+    unsigned long long last_used=0;
+    StreamPlans() {hip_check(hipEventCreateWithFlags(&completed,hipEventDisableTiming));}
+    ~StreamPlans() {if(completed)hipEventDestroy(completed);}
 };
 using StreamKey=std::tuple<int,bool,unsigned long long>;
 thread_local std::map<StreamKey,StreamPlans> streams;
@@ -285,12 +289,25 @@ Handle* capture_handle(int device,unsigned long long id,hipGraph_t graph,
     return token->handle;
 }
 
+// Graphs own their handles independently. Recycle an eager stream slot only
+// after its last submitted GEMM has completed; the stream itself may already
+// be destroyed, so query our event rather than a potentially recycled pointer.
+thread_local unsigned long long use_sequence=0;
 bool can_admit_explicit_stream(int device) {
     int count=0;
+    auto oldest=streams.end();
     for(auto plan=streams.lower_bound({device,true,0});
         plan!=streams.end() && std::get<0>(plan->first)==device;++plan) {
-        if(++count==max_explicit_streams)return false;
+        ++count;
+        auto& value=plan->second;
+        const auto status=value.last_used ? hipEventQuery(value.completed) : hipSuccess;
+        if(status==hipErrorNotReady)continue;
+        hip_check(status);
+        if(oldest==streams.end() || value.last_used<oldest->second.last_used)oldest=plan;
     }
+    if(count<max_explicit_streams)return true;
+    if(oldest==streams.end())return false;
+    streams.erase(oldest);
     return true;
 }
 
@@ -351,7 +368,10 @@ extern "C" int hcu_int8_lt_run(int m,int n,int k,const void* a,const void* w,
         if(allow_tune==1 && !plans->second.capture_spare
                 && capture_count(device)<max_capture_handles)
             plans->second.capture_spare=std::make_unique<Handle>();
-        state.run(state.handle,state.algo,a,w,out,stream);return 1;
+        state.run(state.handle,state.algo,a,w,out,stream);
+        hip_check(hipEventRecord(plans->second.completed,stream));
+        plans->second.last_used=++use_sequence;
+        return 1;
     } catch(...) {return -1;}
 }
 

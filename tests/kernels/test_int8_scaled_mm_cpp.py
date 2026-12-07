@@ -242,7 +242,7 @@ def _check_concurrent_eager_streams():
         _independent(out, *args)
 
 
-def test_explicit_stream_cache_is_bounded_and_keeps_default_stream_available():
+def test_completed_stream_slots_recycle_while_their_graphs_remain_live():
     _run_with_fresh_stream_cache(_check_stream_cache_bound)
 
 
@@ -250,19 +250,62 @@ def test_explicit_stream_cache_is_bounded_and_keeps_default_stream_available():
 def _check_stream_cache_bound():
     from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
 
-    args = _inputs(29, 160, 240)
     caller_stream = torch.cuda.current_stream()
-    streams = [torch.cuda.Stream() for _ in range(6)]
-    for index, stream in enumerate(streams):
+    streams = [torch.cuda.Stream() for _ in range(12)]
+    # V2 has separate streams for temporary memory-profiling graphs and real
+    # target/draft graph banks. Sequential completed streams must not consume
+    # the four eager slots permanently. Retain all graphs across evictions.
+    captured = []
+    for stream in streams:
+        args = _inputs(29, 160, 240)
+        graph, output = _capture_scaled_mm(stream, *args)
+        stream.synchronize()
+        captured.append((graph, output, args))
+    for stream, (graph, output, args) in zip(streams, captured):
+        args[0].random_(-8, 9)
         stream.wait_stream(caller_stream)
         with torch.cuda.stream(stream):
-            output = try_scaled_mm(*args)
-            assert (output is not None) == (index < 4)
+            graph.replay()
+    for stream, (graph, output, args) in zip(streams, captured):
         stream.synchronize()
+        _independent(output, *args)
     with torch.cuda.stream(streams[0]):
         assert try_scaled_mm(*args) is not None
     streams[0].synchronize()
     _independent(try_scaled_mm(*args), *args)
+
+
+def test_busy_eager_stream_slots_are_not_recycled():
+    _run_with_fresh_stream_cache(_check_busy_stream_slots)
+
+
+@torch.inference_mode()
+def _check_busy_stream_slots():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    args = _inputs(29, 160, 240)
+    caller = torch.cuda.current_stream()
+    streams = [torch.cuda.Stream() for _ in range(5)]
+    for stream in streams[:4]:
+        stream.wait_stream(caller)
+        with torch.cuda.stream(stream):
+            assert try_scaled_mm(*args) is not None
+        stream.synchronize()
+    outputs=[]
+    for stream in streams[:4]:
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(2_000_000_000)
+            outputs.append(try_scaled_mm(*args))
+    assert all(not stream.query() for stream in streams[:4])
+    with torch.cuda.stream(streams[4]):
+        assert try_scaled_mm(*args) is None
+    for stream, output in zip(streams[:4], outputs):
+        stream.synchronize()
+        _independent(output, *args)
+    with torch.cuda.stream(streams[4]):
+        output = try_scaled_mm(*args)
+        assert output is not None
+    streams[4].synchronize()
+    _independent(output, *args)
 
 
 @pytest.mark.parametrize('m,n,k',[(6,32768,1280),(1,129280,5120),(42,5120,8192)])
