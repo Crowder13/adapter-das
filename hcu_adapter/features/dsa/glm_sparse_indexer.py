@@ -145,7 +145,7 @@ def prepare(layer, config):
         or layer.candidate_blocks is not None or layer.candidate_block_size
         or layer.candidate_write or layer.dcp_world_size != 1 or layer.use_pcp
     ):
-        raise ValueError("GLM-5.2 DSA requires FP8 ratio 1 without candidate blocks or speculative decoding")
+        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no PCP and no candidate blocks or writes")
     add_indexer_split(config.compilation_config)
     _register(current_platform.dispatch_key)
 
