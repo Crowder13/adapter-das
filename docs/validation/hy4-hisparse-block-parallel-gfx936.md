@@ -76,6 +76,7 @@ or preemptions:
 | GPU-only12GiB | 38.6227 | 57.1405 | 85.4293 | 6356/9220 (68.94%) |
 | HiSparse5GiB + shared host8GiB | 60.5608 | 41.3043 | 62.7378 | 6407/8980 (71.35%) |
 | HiSparse repeat, same service after full HumanEval | 58.4951 | 45.7352 | 66.7352 | 6370/9185 (69.35%) |
+| GPU-only reverse-order repeat | 39.2059 | 57.6973 | 74.7398 | 6550/8285 (79.06%) |
 
 Each HiSparse rank had3,116,952–3,116,972 host misses, or2,044,720,512–2,044,733,632
 logical H2D bytes. Calls83→668 remained inside one native counter window with no
@@ -83,9 +84,61 @@ pending copy. Thus this is actual-swap evidence, not a resident-only HiSparse
 measurement. This first pair shows56.80% higher throughput and27.71% lower mean
 TPOT than the resident comparator. The HiSparse repeat also completed8/8, zero
 preemptions, with2,165,429,760–2,165,621,312 logical H2D bytes per rank in one
-counter window (calls2658→3208, no pending copy). A fresh resident replication
-and the short C64 pair are still pending; they are not claimed passed here.
+counter window (calls2658→3208, no pending copy). The resident replication completed8/8 with zero preemptions. Its paired
+comparison confirms49.20% higher HiSparse throughput and20.73% lower mean TPOT.
 These long results do not establish the4K/1K latency target.
+
+## Capacity-pressure counterexample:4K/1K/C64
+
+| Deployment | Output tokens/s | Mean TPOT ms | P95 TPOT ms | P95 TTFT s | DFly acceptance | Timed preemptions |
+|---|---:|---:|---:|---:|---:|---:|
+| GPU-only12GiB | 477.53 | 75.80 | 105.78 | 75.00 | 70.76% | 0 |
+| HiSparse5GiB + shared host8GiB | 303.21 | 62.47 | 120.40 | 185.01 | 71.92% | 113 |
+
+Both64/64 succeeded. The small-budget HiSparse deployment is36.50% slower in
+output throughput and FAILS the general<=5% target. Cached metrics show nearly
+full KV usage, waiting requests and repeated preemptions; the two deployments
+have different GPU budgets. This is not a code-before/after regression verdict.
+Each HiSparse rank has2,309,983,296 logical H2D bytes in a stable counter window
+(calls212→1296). Thus it is not a no-swap shortcut. A capacity-matched comparison
+is still needed; the positive C4 result does not certify this workload.
+
+## Requested64K/1K concurrency2 and32
+
+Same four cards, installed source and parameters; each case has four warmup
+requests with128 output tokens. C2 measures four requests and C32 measures32.
+Raw token counts confirm65536 input/1024 output for every request, with no
+truncation, errors or ignored failed cases. These are single warmed samples,
+not confidence intervals or a certification of all workloads.
+
+| Client concurrency | Deployment | Output tokens/s | Mean TTFT s | P95 TTFT s | Mean TPOT ms | P95 TPOT ms | DFly acceptance | Preemptions |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 2 | GPU12GiB | 36.57 | 31.00 | 42.68 | 23.79 | 30.67 | 87.98% | 0 |
+| 2 | HiSparse5GiB + host8GiB | 48.13 | 16.12 | 21.64 | 23.08 | 34.40 | 61.57% | 0 |
+| 32 | GPU12GiB | 43.36 | 373.96 | 695.00 | 277.36 | 453.32 | 73.54% | 0 |
+| 32 | HiSparse5GiB + host8GiB | 67.91 | 230.83 | 438.81 | 80.01 | 106.37 | 81.84% | 0 |
+
+C2: HiSparse throughput change +31.63%; mean TPOT reduction +2.97%; P95 TPOT change +12.18%.
+
+C32: HiSparse throughput change +56.62%; mean TPOT reduction +71.15%; P95 TPOT change -76.53%.
+
+Client concurrency32 is not32 simultaneous decode requests. The cached server
+metrics show admission/queueing; configured max-context capacity estimates are
+12.09x GPU-only and4.79x HiSparse. Peak overlap of responses after their first
+token is 18 GPU-only and7 HiSparse; those intervals also include pauses
+and are not instantaneous GPU batch sizes. Cache capacity and prefill scheduling
+must be separated before attributing latency to the resolver.
+
+Acceptance ratios are retained rather than treated as proof of accuracy. These
+performance inputs are random tokens with ignore-EOS forced output; the fixed
+HumanEval protocol below is the task-quality gate. This matrix does not establish
+valid-task64K accuracy or true32-way simultaneous decode behavior.
+
+For these long cases, use the benchmark client below with `--max-concurrency 2`
+and `--num-prompts 4`, or `--max-concurrency 32` and `--num-prompts 32` in the
+measurement command. Both retain four128-output warmup requests. Low-rate cached
+Prometheus sampling every10s records running/waiting counts during this added
+matrix; no collective RPC, profiler or build occurs during timing.
 
 ## Full HumanEval accuracy
 
@@ -112,9 +165,10 @@ No fresh full164 Eager model was run.
 
 ## Serve command
 
-This preserves the measured model/Graph/DFly/HiSparse geometry. Laboratory-only
+This reproduces the fixed-budget diagnostic model/Graph/DFly/HiSparse
+geometry; it is not a recommendation that5GiB+8GiB sustains64 long requests. Laboratory-only
 worker RPC instrumentation and cache-directory isolation are omitted. The
-production command does not need `VLLM_SERVER_DEV_MODE=1`, host/capability
+reproduction command does not need `VLLM_SERVER_DEV_MODE=1`, host/capability
 activation variables, an explicit V2/spawn environment variable, or a JSON file.
 The two all-reduce settings retain the benchmark's AITER route.
 
