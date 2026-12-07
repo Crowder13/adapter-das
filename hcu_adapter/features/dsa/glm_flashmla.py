@@ -9,6 +9,7 @@ SUPPORTED_ARCHES = frozenset({"gfx936", "gfx938"})
 ARCH = "HcuGlmMoeDsaFlashMLAForCausalLM"
 OP_NAME = "hcu_glm52_gfx936_dsa_indexer"
 _MODEL = "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM"
+MTP_ARCH = "HcuGlmDsaFlashMLAMTP"
 _registered = False
 
 
@@ -21,6 +22,9 @@ def register_model():
     if ARCH in ModelRegistry.get_supported_archs():
         raise RuntimeError("GLM FlashMLA model registration has another owner")
     ModelRegistry.register_model(ARCH, _MODEL)
+    if MTP_ARCH in ModelRegistry.get_supported_archs():
+        raise RuntimeError("GLM MTP model registration has another owner")
+    ModelRegistry.register_model(MTP_ARCH, "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP")
     _registered = True
 
 
@@ -48,14 +52,19 @@ def configure(config, architecture):
         raise ValueError("GLM FLASHMLA_SPARSE requires fp8_ds_mla and FP8 DSA with 32x128 queries and top-k 2048")
     parallel = config.parallel_config
     if (
-        config.speculative_config is not None
-        or config.attention_config.hisparse_config is not None
+        config.attention_config.hisparse_config is not None
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.data_parallel_size != 1
-        or parallel.enable_expert_parallel
     ):
         raise ValueError("GLM FLASHMLA_SPARSE requires plain TP with no speculative decoding or HiSparse")
+
+    speculative = config.speculative_config
+    if speculative is not None and (
+        getattr(speculative, "method", None) != "mtp"
+        or getattr(speculative, "num_speculative_tokens", None) != 3
+    ):
+        raise ValueError("GLM speculative candidate supports only mtp with 3 tokens")
 
     _require_provider()
     original = model.hf_config
@@ -64,6 +73,17 @@ def configure(config, architecture):
     model.hf_config = selected
     if model.hf_text_config is original:
         model.hf_text_config = selected
+
+    if speculative is not None:
+        draft = speculative.draft_model_config
+        if draft is None:
+            raise ValueError("GLM MTP draft configuration is unavailable")
+        draft_original = draft.hf_config
+        draft_selected = copy(draft_original)
+        draft_selected.architectures = [MTP_ARCH]
+        draft.hf_config = draft_selected
+        if draft.hf_text_config is draft_original:
+            draft.hf_text_config = draft_selected
 
     load = config.load_config
     if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:

@@ -86,6 +86,7 @@ def test_glm_selects_core_generic_model_with_existing_indexer_owner(monkeypatch)
     glm_flashmla.register_model()
     assert registered == {
         glm_flashmla.ARCH: "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM",
+        glm_flashmla.MTP_ARCH: "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
     }
 
 
@@ -96,3 +97,4 @@ def test_default_glm_checkpoint_read_preserves_explicit_strategy(monkeypatch, re
     cfg.load_config.safetensors_load_strategy = requested
     glm_flashmla.configure(cfg, "gfx936")
     assert cfg.load_config.safetensors_load_strategy == expected
+
