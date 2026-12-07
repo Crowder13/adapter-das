@@ -23,3 +23,24 @@ def test_ep_mtp_uses_private_core_configs(monkeypatch, arch):
     assert selected.hf_config is selected.hf_text_config
     assert selected.hf_config.architectures == [glm_flashmla.MTP_ARCH]
 
+
+def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
+    import ast
+    from pathlib import Path
+    from hcu_adapter.features.dsa import glm_sparse_indexer
+    source = Path(glm_sparse_indexer.__file__).read_text()
+    fn = next(n for n in ast.walk(ast.parse(source))
+              if isinstance(n, ast.FunctionDef) and n.name == "decode_logits")
+    calls = []
+    namespace = {"core": NS(rocm_fp8_paged_mqa_logits_triton=
+        lambda *args, **kwargs: calls.append((args, kwargs)) or "mtp"),
+        "paged_logits": lambda *args: calls.append(args) or "single"}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "<production-decode>", "exec"), namespace)
+    decode = namespace["decode_logits"]
+    q = NS(shape=(2, 4, 32, 128))
+    lengths = object()
+    assert decode(q, "cache", "weights", lengths, "tables", None, 32768) == "mtp"
+    assert calls[0][0] == (q, "cache", "weights", lengths, "tables", 32768)
+    assert calls[0][1] == {"cache_layout": "SHUFFLE"}
+    with pytest.raises(RuntimeError, match="compress_ratio"):
+        decode(q, None, None, None, None, None, 32768, compress_ratio=2)
