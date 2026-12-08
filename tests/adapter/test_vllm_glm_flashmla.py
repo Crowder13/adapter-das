@@ -86,7 +86,6 @@ def test_glm_selects_core_generic_model_with_existing_indexer_owner(monkeypatch)
     glm_flashmla.register_model()
     assert registered == {
         glm_flashmla.ARCH: "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM",
-        glm_flashmla.MTP_ARCH: "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
     }
 
 
