@@ -21,8 +21,9 @@ def test_ep_mtp_uses_private_core_configs(monkeypatch, arch):
     assert draft.architectures == ["DeepseekV32MTPModel"]
     selected = cfg.speculative_config.draft_model_config
     assert selected.hf_config is selected.hf_text_config
-    assert selected.hf_config is draft
-    assert selected.hf_config.architectures == ["DeepseekV32MTPModel"]
+    assert selected.hf_config is not draft
+    assert selected.hf_config.architectures == ["DeepSeekMTPModel"]
+    assert draft.architectures == ["DeepseekV32MTPModel"]
 
 
 def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
@@ -68,4 +69,17 @@ def test_preserved_draft_matches_real_core_mrv1_tuple_contract(monkeypatch):
     proposer = NS(method="mtp",
         draft_model_config=cfg.speculative_config.draft_model_config)
     assert namespace["model_returns_tuple"](proposer) is True
-    assert proposer.draft_model_config.hf_config is draft
+    assert proposer.draft_model_config.hf_config is not draft
+    assert proposer.draft_model_config.hf_config.architectures == ["DeepSeekMTPModel"]
+
+
+def test_generic_mtp_registry_and_decoder_are_cli_aware():
+    import os
+    if not os.environ.get("VLLM_TARGET_ROOT"):
+        pytest.skip("requires explicit Core checkout")
+    root = Path(os.environ["VLLM_TARGET_ROOT"])
+    registry = (root/"vllm/model_executor/models/registry.py").read_text()
+    assert '"DeepSeekMTPModel": ("deepseek_mtp", "DeepSeekMTP")' in registry
+    mtp = (root/"vllm/model_executor/models/deepseek_mtp.py").read_text()
+    assert "from .deepseek_v2 import (" in mtp
+    assert "self.mtp_block = DeepseekV2DecoderLayer(" in mtp
