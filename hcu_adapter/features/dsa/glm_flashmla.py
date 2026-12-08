@@ -62,6 +62,13 @@ def configure(config, architecture):
     ):
         raise ValueError("GLM speculative candidate supports only mtp with 3 tokens")
 
+    if speculative is not None:
+        draft = speculative.draft_model_config
+        if getattr(draft.hf_config, "architectures", None) not in (
+            ["DeepseekV32MTPModel"], ["DeepSeekMTPModel"],
+        ):
+            raise ValueError("GLM packed FP8 MTP requires a supported Core DeepSeek draft")
+
     _require_provider()
     original = model.hf_config
     selected = copy(original)
@@ -70,8 +77,17 @@ def configure(config, architecture):
     if model.hf_text_config is original:
         model.hf_text_config = selected
 
-    # Preserve Core's draft architecture and model_returns_tuple contract.
-    # The stock DeepSeek MTP owner already handles the draft configuration.
+    if speculative is not None:
+        # The platform V32 draft hardcodes AMD sparse MLA, whose ordinary FP8
+        # reader cannot consume the packed fp8_ds_mla writer. The generic Core
+        # MTP owner retains the tuple protocol and CLI-aware attention route.
+        draft = speculative.draft_model_config
+        original_draft = draft.hf_config
+        selected_draft = copy(original_draft)
+        selected_draft.architectures = ["DeepSeekMTPModel"]
+        draft.hf_config = selected_draft
+        if draft.hf_text_config is original_draft:
+            draft.hf_text_config = selected_draft
 
     load = config.load_config
     if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:
