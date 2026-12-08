@@ -493,6 +493,18 @@ swap paths without migrating the newer owner ABI. The target-only provider
 checks cover its resident and swap paths. Use the paired HY4 profile for
 DFly, host transfer and Graph qualification.
 
+Large speculative unions must not serialize the full LRU and output plan on one
+GPU thread. Preserve exact oldest-first eviction, first-reference copy masks,
+duplicate cached-ID ordering and stable valid-front packing with block-uniform
+scans independent of subgroup width. Keep previously admitted LDS capacities;
+scan scratch that cannot fit uses a stream-owned device allocation. Reconcile
+Kineto Graph gaps with CUDA-event timings: a long resolver can be missing from
+the visible kernel table. Use the relative benchmark and changed-input Graph
+regressions in `tests/kernels/hisparse` before model performance/accuracy gates.
+Installed gfx936 results, exact scope and server/client commands are retained in
+`docs/validation/hy4-hisparse-block-parallel-gfx936.md`; do not generalize a
+resident-versus-swapped comparison or native event ratios to all model workloads.
+
 
 For sparse FlashMLA provider drift, compare the vendor wrapper's actual sparse
 branch before admitting optional MSA parameters. Retain the exact sparse prefix,
@@ -507,3 +519,9 @@ Bind only a private consumer namespace at construction, retain the original
 capture decorator and Core top-k/metadata, and reject foreign consumers. Check
 actual paged-provider signatures: the official Triton launcher has no vendor
 cache_layout keyword. Test native prefill, ragged MTP and changed-input Graph.
+
+### GLM SlimQuant MTP packed-KV draft routing
+
+For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existing Core DeepSeekMTPModel on a private draft HF configuration copy. The platform DeepseekV32MTPModel uses an AMD-specific sparse reader that does not consume the packed 656-byte KV record (512 FP8 NoPE bytes, 16 scale bytes, 128 BF16 RoPE bytes). Preserving only MRV1 tuple recognition does not qualify the cache layout. Do not rewrite the tuple method, global registry or original shared HF config. Unknown draft architectures must fail before target config mutation. Main/draft cache and indexer metadata remain Core-owned.
+
+Regression: tests/adapter/test_glm_flashmla_cpu.py exercises real configure, private config ownership, foreign-draft rejection and real Core MRV1 function body. With VLLM_TARGET_ROOT it audits the actual registry/source chain and the 99/100-page layout counterexamples. Each PR branch: 6 CPU tests passed against source snapshots from pinned Core6d95a597b8; also passed against official4ba787ec. This is a source/config contract check, not full live ModelRegistry/backend construction, HCU attention execution, Graph or model accuracy qualification. Rerun target service/MTP3 and HumanEval after deployment; prior model scores do not validate this changed draft route.
