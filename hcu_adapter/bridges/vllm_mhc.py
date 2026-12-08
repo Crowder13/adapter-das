@@ -34,8 +34,6 @@ SPLIT_VARIABLE = 'HCU_VLLM_MHC_PRE_SPLIT_K'
 DELAYED_FUSION_VARIABLE = 'HCU_VLLM_MHC_DELAYED_FUSION'
 MEGA_VARIABLE = 'HCU_VLLM_MHC_MEGA'
 VALIDATED_ARCHES = frozenset({'gfx936', 'gfx938'})
-_MEGA_DEFAULT_VLLM = '0.33.0+dtk2610.torch2130.2611101131.g7364da'
-_MEGA_LEGACY_DEEPGEMM = '2.1.0+dtk2610.torch2130.2611122142.g793351'
 
 
 class MhcCompatibilityError(RuntimeError):
@@ -104,10 +102,8 @@ def selected_delayed_fusion(mode):
 
 @lru_cache(maxsize=1)
 def _default_mega_provider():
-    from hcu_adapter.bridges.vllm import detect_hcu, _installed_vllm_version
+    from hcu_adapter.bridges.vllm import detect_hcu
 
-    if _installed_vllm_version() != _MEGA_DEFAULT_VLLM:
-        return None
     detected = detect_hcu()
     if not detected.detected or detected.architecture != 'gfx938':
         return None
@@ -123,9 +119,10 @@ def _default_mega_provider():
                  deepgemm_version, error)
         return None
 
-    # The previously qualified global default retains its wider scope. Other
-    # compatible builds use Mega only for the DSV4.1 Flash PCP prefill profile.
-    return provider, deepgemm_version != _MEGA_LEGACY_DEEPGEMM
+    # Compatible DeepGEMM builds enable Mega mHC globally by default (both
+    # Prefill and Decode); small-row batches (<= 64) still take the verified
+    # split boundary fast-path in HcuMHCPreDelayedOp.forward_hip.
+    return provider, False
 
 
 def selected_mega():
