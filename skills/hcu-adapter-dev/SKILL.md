@@ -20,6 +20,12 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
+
 ## 黄金法则（历史 bug 换来的，违反必踩坑）
 
 当前 SGLang 迭代（2026-11-03 用户要求）：社区源码文件不改写；
@@ -486,6 +492,18 @@ Carry #69057 valid-front packing for counts+attention on both resident-only and
 swap paths without migrating the newer owner ABI. The target-only provider
 checks cover its resident and swap paths. Use the paired HY4 profile for
 DFly, host transfer and Graph qualification.
+
+Large speculative unions must not serialize the full LRU and output plan on one
+GPU thread. Preserve exact oldest-first eviction, first-reference copy masks,
+duplicate cached-ID ordering and stable valid-front packing with block-uniform
+scans independent of subgroup width. Keep previously admitted LDS capacities;
+scan scratch that cannot fit uses a stream-owned device allocation. Reconcile
+Kineto Graph gaps with CUDA-event timings: a long resolver can be missing from
+the visible kernel table. Use the relative benchmark and changed-input Graph
+regressions in `tests/kernels/hisparse` before model performance/accuracy gates.
+Installed gfx936 results, exact scope and server/client commands are retained in
+`docs/validation/hy4-hisparse-block-parallel-gfx936.md`; do not generalize a
+resident-versus-swapped comparison or native event ratios to all model workloads.
 
 
 For sparse FlashMLA provider drift, compare the vendor wrapper's actual sparse
