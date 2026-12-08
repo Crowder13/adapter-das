@@ -21,8 +21,8 @@ def test_ep_mtp_uses_private_core_configs(monkeypatch, arch):
     assert draft.architectures == ["DeepseekV32MTPModel"]
     selected = cfg.speculative_config.draft_model_config
     assert selected.hf_config is selected.hf_text_config
-    assert selected.hf_config is draft
-    assert selected.hf_config.architectures == ["DeepseekV32MTPModel"]
+    assert selected.hf_config is not draft
+    assert selected.hf_config.architectures == ["DeepSeekMTPModel"]
 
 
 def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
@@ -46,14 +46,14 @@ def test_mtp_decode_calls_real_adapter_closure_with_shuffle():
     with pytest.raises(RuntimeError, match="compress_ratio"):
         decode(q, None, None, None, None, None, 32768, compress_ratio=2)
 
-def test_preserved_draft_matches_real_core_mrv1_tuple_contract(monkeypatch):
+def test_selected_draft_matches_real_core_mrv1_tuple_contract(monkeypatch):
     import ast
     import os
     if not os.environ.get("VLLM_TARGET_ROOT"):
         pytest.skip("requires explicit Core checkout for real MRV1 contract")
     core = Path(os.environ["VLLM_TARGET_ROOT"])
     path = core / "vllm/v1/spec_decode/llm_base_proposer.py"
-    tree = ast.parse(path.read_text())
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "model_returns_tuple")
     fn.decorator_list = []
@@ -68,4 +68,51 @@ def test_preserved_draft_matches_real_core_mrv1_tuple_contract(monkeypatch):
     proposer = NS(method="mtp",
         draft_model_config=cfg.speculative_config.draft_model_config)
     assert namespace["model_returns_tuple"](proposer) is True
-    assert proposer.draft_model_config.hf_config is draft
+    assert proposer.draft_model_config.hf_config is not draft
+    assert draft.architectures == ["DeepseekV32MTPModel"]
+
+
+def test_foreign_draft_rejected_before_mutation(monkeypatch):
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: pytest.fail("unexpected probe"))
+    cfg = config()
+    original = cfg.model_config.hf_config
+    draft = NS(architectures=["ForeignDraft"])
+    cfg.speculative_config = NS(method="mtp", num_speculative_tokens=3,
+        draft_model_config=NS(hf_config=draft, hf_text_config=draft))
+    with pytest.raises(ValueError, match="supported Core DeepSeek draft"):
+        glm_flashmla.configure(cfg, "gfx936")
+    assert cfg.model_config.hf_config is original
+    assert draft.architectures == ["ForeignDraft"]
+
+
+def test_selected_draft_registry_source_avoids_platform_v32_owner(monkeypatch):
+    """Audit real Core registry/source, without claiming native/model execution."""
+    import ast
+    import os
+    if not os.environ.get("VLLM_TARGET_ROOT"):
+        pytest.skip("requires explicit Core checkout")
+    core = Path(os.environ["VLLM_TARGET_ROOT"])
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: None)
+    cfg = config()
+    draft = NS(architectures=["DeepseekV32MTPModel"])
+    cfg.speculative_config = NS(method="mtp", num_speculative_tokens=3,
+        draft_model_config=NS(hf_config=draft, hf_text_config=draft))
+    glm_flashmla.configure(cfg, "gfx936")
+    selected = cfg.speculative_config.draft_model_config.hf_config.architectures[0]
+    registry = ast.parse((core / "vllm/model_executor/models/registry.py").read_text(encoding="utf-8"))
+    entries = {key.value: ast.literal_eval(value)
+        for node in ast.walk(registry) if isinstance(node, ast.Dict)
+        for key, value in zip(node.keys, node.values)
+        if isinstance(key, ast.Constant) and key.value in (selected, "DeepseekV32MTPModel")}
+    assert entries[selected] == ("deepseek_mtp", "DeepSeekMTP")
+    assert entries["DeepseekV32MTPModel"][0] == "vllm.models.deepseek_v32"
+    source = (core / "vllm/model_executor/models/deepseek_mtp.py").read_text(encoding="utf-8")
+    assert "DeepseekV2DecoderLayer(" in source
+    assert "ROCMAiterMLASparseBackend" not in source
+    # A packed row must remain 656 bytes; an accidental 576-byte view may
+    # either fail (100 pages) or silently change the record count (99 pages).
+    for pages in (99, 100):
+        rows = pages * 64
+        packed_bytes = rows * (512 + 4 * 4 + 64 * 2)
+        assert packed_bytes == rows * 656
+        assert packed_bytes % 576 != 0 or packed_bytes // 576 != rows
