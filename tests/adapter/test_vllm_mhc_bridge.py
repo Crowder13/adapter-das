@@ -215,9 +215,8 @@ def test_mega_rejects_unsupported_startup_before_import(seams, monkeypatch, mode
 def test_mega_default_is_scoped_and_can_be_disabled(seams, monkeypatch, mode, arch, deepgemm, expected):
     m = seams.m
     monkeypatch.setenv('HCU_VLLM_MHC_IMPL', mode)
-    monkeypatch.setattr(host, '_installed_vllm_version', lambda: m._MEGA_DEFAULT_VLLM)
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
-    monkeypatch.setattr(m.metadata, 'version', lambda _: m._MEGA_LEGACY_DEEPGEMM)
+    monkeypatch.setattr(m.metadata, 'version', lambda _: '2.1.0+dtk2610.torch2130.2611122142.g793351')
 
     def load():
         assert mode == 'aiter' and arch == 'gfx938'
@@ -232,12 +231,13 @@ def test_mega_default_is_scoped_and_can_be_disabled(seams, monkeypatch, mode, ar
     assert not m.selected_mega()
 
 
+@pytest.mark.parametrize('vllm_version', ['0.33.0+compatible', '0.33.0+dtk2610.torch2130.2612070000.gabcdef'])
 @pytest.mark.parametrize('version', ['2.1.0+dtk2610.torch2130.2611252006.g5a7dc6',
                                     '2.2.0+later-build', None])
-def test_compatible_deepgemm_defaults_to_pcp_scoped_mega(seams, monkeypatch, version):
+def test_compatible_deepgemm_defaults_to_global_mega(seams, monkeypatch, vllm_version, version):
     m = seams.m
     monkeypatch.setenv('HCU_VLLM_MHC_IMPL', 'aiter')
-    monkeypatch.setattr(host, '_installed_vllm_version', lambda: m._MEGA_DEFAULT_VLLM)
+    monkeypatch.setattr(host, '_installed_vllm_version', lambda: vllm_version)
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, 'gfx938', 'test'))
     def installed_version(name):
         if version is None:
@@ -246,7 +246,7 @@ def test_compatible_deepgemm_defaults_to_pcp_scoped_mega(seams, monkeypatch, ver
     monkeypatch.setattr(m.metadata, 'version', installed_version)
     seams.modules['hcu_adapter.kernels.mhc_mega'] = SimpleNamespace(load_provider=object)
     assert m.selected_mega()
-    assert m._mega_requires_pcp()
+    assert not m._mega_requires_pcp()
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '1')
     assert m.selected_mega() and not m._mega_requires_pcp()
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
@@ -298,6 +298,7 @@ def _mega_seams(s, monkeypatch):
 def test_mega_default_keeps_delayed_fusion_without_vendor_import(seams, monkeypatch):
     s = seams
     aiter_runtime, ops = _mega_seams(s, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
     monkeypatch.setenv('HCU_VLLM_MHC_DELAYED_FUSION', '1')
     assert s.m.install()
     # An accidental Mega import would fail against the fixture's closed module map.
@@ -310,7 +311,6 @@ def test_mega_default_keeps_delayed_fusion_without_vendor_import(seams, monkeypa
 def test_mega_default_keeps_serving_when_deepgemm_probe_fails(seams, monkeypatch, caplog, error):
     s = seams
     _, ops = _mega_seams(s, monkeypatch)
-    monkeypatch.setattr(host, '_installed_vllm_version', lambda: s.m._MEGA_DEFAULT_VLLM)
     calls = []
 
     def load():
@@ -343,14 +343,13 @@ def test_mega_provider_missing_refuses_before_publication(seams, monkeypatch):
 
 
 @pytest.mark.parametrize('entry', ['fallback', 'mega', 'opaque'])
-@pytest.mark.parametrize('default_pcp', [False, True])
-def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entry, default_pcp):
+@pytest.mark.parametrize('via_default', [False, True])
+def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entry, via_default):
     s = seams
     aiter_runtime, ops = _mega_seams(s, monkeypatch)
-    if default_pcp:
-        monkeypatch.setattr(host, '_installed_vllm_version', lambda: s.m._MEGA_DEFAULT_VLLM)
+    if via_default:
         monkeypatch.setattr(s.m.metadata, 'version', lambda _: '2.2.0+new-build')
-        active = SimpleNamespace(width=8)
+        active = SimpleNamespace(width=1)
         monkeypatch.setitem(sys.modules, 'vllm.config',
                             SimpleNamespace(get_current_vllm_config_or_none=lambda: active))
         monkeypatch.setattr(s.m, 'supports_native_pcp_defaults', lambda cfg: cfg.width in (4, 8))
@@ -383,7 +382,7 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     assert s.m.install()
     assert s.m._publication.mega_provider is provider
     assert factor_inputs[0]['mega_requested'] is True
-    assert factor_inputs[0]['mega_requires_pcp'] is default_pcp
+    assert factor_inputs[0]['mega_requires_pcp'] is False
     assert factor_inputs[0]['mega'] == {'source': 'vendor'}
     assert len(factor_inputs[0]['sources']) == 7
     assert factor_inputs[0]['delayed_fusion_requested'] is True
@@ -396,12 +395,6 @@ def test_mega_route_fallback_and_health_at_both_entries(seams, monkeypatch, entr
     delayed = s.mhc.MHCPreDelayedOp().forward_hip
     args = ('residual', 'fn', 'scale', 'base', 1e-6, 1e-6, 1e-6, 2.0, 20, 'pre_mix')
     kwargs = dict(sublayer_out='sublayer', post_layer_mix='p', comb_res_mix='c')
-    if default_pcp:
-        active.width = 1
-        assert s.mhc.MHCPreDelayedOp().forward_hip(*args, **kwargs) == (
-            'updated', 'post', 'comb', 'layer', 'next')
-        assert events == ['post', 'delayed']
-        events.clear()
     health_checks.clear()
     assert delayed(*args, **kwargs) == ('updated', 'post', 'comb', 'layer', 'next')
     assert health_checks == ['check']
