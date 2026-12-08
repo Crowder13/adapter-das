@@ -88,21 +88,31 @@ TORCH_TAG="$("$PY" -c 'import re, torch; print("torch" + "".join(re.findall(r"\d
 DAS_PLATFORM_TAG="dtk${DTK_TAG}.${TORCH_TAG}"
 export DAS_PLATFORM_TAG
 
-# one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.sglang<version>];
+# one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.<host><version>];
 # --no-stamp keeps the ABI platform label but drops the per-build suffix.
-# The sglang part is present only on a sglang release line, where
-# ci/line_card.json names the version (governance §7.5), so a wheel name says
-# which line it belongs to.
-LINE_SGLANG=""
+# The host/version part is present only on a release line whose
+# ci/line_card.json sets "kind": "release" (governance §7.5), e.g.
+# .sglang1.0.0 or .vllm0.32.0; main ("kind": "development") and branches
+# without a line card stay without a host suffix.
+LINE_HOST_SUFFIX=""
 if [ -f "$ROOT/ci/line_card.json" ]; then
-    LINE_SGLANG="$(sed -n 's/^.*"sglang": *"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
-    if [ -z "$LINE_SGLANG" ]; then
-        echo "build.sh: ci/line_card.json does not name a sglang version" >&2
-        exit 1
+    LINE_KIND="$(sed -n 's/^.*"kind"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+    if [ "$LINE_KIND" = "release" ]; then
+        LINE_HOST="$(sed -n 's/^.*"host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+        LINE_HOST_VER="$(sed -n 's/^.*"host_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+        if [ -z "$LINE_HOST" ] && [ -z "$LINE_HOST_VER" ]; then
+            LINE_HOST_VER="$(sed -n 's/^.*"sglang"[[:space:]]*:[[:space:]]*"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+            [ -n "$LINE_HOST_VER" ] && LINE_HOST="sglang"
+        fi
+        if [ -z "$LINE_HOST" ] || [ -z "$LINE_HOST_VER" ]; then
+            echo "build.sh: release ci/line_card.json must set host and host_version" >&2
+            exit 1
+        fi
+        LINE_HOST_SUFFIX=".${LINE_HOST}${LINE_HOST_VER}"
     fi
 fi
 if [ "$USE_STAMP" = 1 ]; then
-    DAS_BUILD_STAMP="${DAS_BUILD_STAMP:-$(date +%y%m%d%H%M).g$(git -C "$ROOT" rev-parse --short=6 HEAD)${LINE_SGLANG:+.sglang${LINE_SGLANG}}}"
+    DAS_BUILD_STAMP="${DAS_BUILD_STAMP:-$(date +%y%m%d%H%M).g$(git -C "$ROOT" rev-parse --short=6 HEAD)${LINE_HOST_SUFFIX}}"
     export DAS_BUILD_STAMP
 else
     unset DAS_BUILD_STAMP
