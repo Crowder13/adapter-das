@@ -5,10 +5,26 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
+
+vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter
+Worker 在 `init_device` 前按 `enable_sleep_mode` 自动安装，覆盖默认 uni/mp
+worker。安装必须早于官方 allocator singleton 创建，保留其类、getter 和原生
+VMM 扩展。全部主机备份完成后才能解除任何 GPU 映射；恢复使用有上限的 pinned
+staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的分配。修改须覆盖
+原版 Core、spawn worker、大分配数值、备份/传输失败重试、选择性唤醒和整模型
+休眠前后生成。原生 map/unmap 失败不属于可恢复的数据传输失败。
+
 不修改 sglang 官方代码，让社区版 sglang 直接跑在海光 HCU（HCU/DTK/HIP）上。
 本仓库的价值主张：**上游 import 什么算子名，我们就提供什么算子名，内部可
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
+
+## vLLM 0.33 MiniMax / GLM 迁移案例
+
+迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
+[已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
+其中区分官方复用、双仓差量、后端 fallback 和历史精度证据，避免重复开发或扩大验收结论。
 
 ## 黄金法则（历史 bug 换来的，违反必踩坑）
 
@@ -314,6 +330,12 @@ CI 宿主标签只选择额外 HCU 车道，不排除公共检查：`sglang`/`ci
 标签事件核对 `github.event.action`，不能把 `labeled` 当作 event_name；不同标签
 的 concurrency 组隔离。完整触发矩阵与一次触发语义见 `docs/ci.md`。
 
+vLLM L1.5 / L2 入口见 `docs/frameworks/vllm-ci-gates.md`。上游测试树只能提供
+tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、来源及测试
+指纹。空选择、漂移、超时和非预期 skip 不得报 PASS。L2 使用本次拥有的
+`vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
+不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
+
 | 你要做的事 | 先读 |
 |---|---|
 | 新增/修改一个算子垫片或影子库 | `references/shadow-matrix.md` |
@@ -459,10 +481,29 @@ import must not load/JIT or inspect a device. CUDA schemas/impl are absent under
 USE_ROCM, so refuse partial registration/schema drift rather than fake capability.
 Metadata uses no hardware subgroup collectives; software copy groups are not
 warp32 assertions. Resolve mapped pinned-host aliases and preserve async lifetime.
+Keep host byte counts in `size_t` through the actual hipify build: untyped
+`std::min/max` can become HIP `int` overloads and corrupt spans above 2 GiB.
+DTK's `RANGE_SIZE` pointer attribute may write only 32 bits; use the inspected
+`hipMemPtrGetInfo` size query while retaining registered range-start, mapped,
+buffer-ID and alias-tail checks. Cover pools above 4 GiB, interior/cross-range
+views and failing queries in CPU helper tests, then run native numerical and
+changed-host Graph replay tests without changing Core or reducing the pool.
 Carry #69057 valid-front packing for counts+attention on both resident-only and
 swap paths without migrating the newer owner ABI. The target-only provider
 checks cover its resident and swap paths. Use the paired HY4 profile for
 DFly, host transfer and Graph qualification.
+
+Large speculative unions must not serialize the full LRU and output plan on one
+GPU thread. Preserve exact oldest-first eviction, first-reference copy masks,
+duplicate cached-ID ordering and stable valid-front packing with block-uniform
+scans independent of subgroup width. Keep previously admitted LDS capacities;
+scan scratch that cannot fit uses a stream-owned device allocation. Reconcile
+Kineto Graph gaps with CUDA-event timings: a long resolver can be missing from
+the visible kernel table. Use the relative benchmark and changed-input Graph
+regressions in `tests/kernels/hisparse` before model performance/accuracy gates.
+Installed gfx936 results, exact scope and server/client commands are retained in
+`docs/validation/hy4-hisparse-block-parallel-gfx936.md`; do not generalize a
+resident-versus-swapped comparison or native event ratios to all model workloads.
 
 
 For sparse FlashMLA provider drift, compare the vendor wrapper's actual sparse

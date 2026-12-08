@@ -264,6 +264,9 @@ def require_runtime_healthy() -> None:
     _RUNTIME_ACTIONS.require_runtime_healthy()
     if _RUNTIME_ACTIONS.runtime_action_in_progress():
         return
+    from hcu_adapter.bridges.vllm_cutedsl_router import require_healthy as require_cutedsl_router_healthy
+
+    require_cutedsl_router_healthy()
     from hcu_adapter.bridges.vllm_mhc import require_healthy as require_mhc_healthy
     from hcu_adapter.bridges.vllm_sparse_indexer import require_healthy as require_indexer_healthy
 
@@ -656,6 +659,9 @@ def hcu_runtime_plugin() -> None:
 
         install_scaled_mm()
         if Version(vllm_version).release[:2] == (0, 33):
+            from hcu_adapter.bridges.vllm_cutedsl_router import install as install_cutedsl_router
+
+            install_cutedsl_router()
             from hcu_adapter.bridges.vllm_input_quant_lightop import (
                 install as install_input_quant_lightop,
             )
@@ -693,6 +699,9 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_minimax_abi import install as install_minimax_abi
 
         install_minimax_abi()
+        from hcu_adapter.bridges.vllm_minimax_sparse import install as install_minimax_sparse
+
+        install_minimax_sparse()
         context = ExtensionContext(
             adapter_version=_installed_adapter_version(),
             vllm_version=vllm_version,

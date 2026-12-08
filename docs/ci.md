@@ -1,5 +1,9 @@
 # CI 分层设计（MR 快速自动测试）
 
+vLLM 的独立 L1.5 上游精选与 L2 `vllm serve` 模型入口见
+[vLLM CI 分层](frameworks/vllm-ci-gates.md)。两层归 Adapter 管理，与 SGLang
+分别记录精确结果；observe、收集成功和 CPU 控制器通过不代表设备验收。
+
 > 触发矩阵、post-merge、HCU 资源规则和 SGLang 升级流程见
 > [ci-execution-plan.md](ci-execution-plan.md)。本文保留当前已经落地的门禁、
 > 工具入口和历史实测账，不把规划中的能力当作已接入能力。
@@ -513,8 +517,13 @@ gfx936/20261016 镜像 + dtk26.04.1 的 HSA 栈上无法完整跑完（楔死非
   版本，装不上只损失速度，门自己降级）；W4-3 的 4 worker 铺开由此真正生效。镜像里没有它
   时门打 `L1: WARN pytest-xdist absent` 并串行跑。实测（同一车、同一卡型，全量 kernels）：
   串行 689s（run 46594291936）→ 4 worker 474.6s（run 46628739189）。
-- **node**：PR 车道门前也装 node（与 nightly 同款），否则
+- **node**：PR 车道与 nightly 的 L1.5 门前都跑 `ci/install_node.sh`，否则
   `test_paged_mqa_aiter_dispatch.py::test_ui_export_load_provider_round_trip` 三条恒红。
+  到 nodejs.org 的出口时快时慢（同一个 30 MiB 包，有 28 秒的 run，也有 5 分钟一个字节
+  不出的 run），所以包只下一次：钉版本的 tarball 按官方 SHA-256 校验后放到车道共用的
+  `/ci_public/adapter-das/cache/node/`，之后的 run 直接拷贝；下载带断点续传，PR 车道该
+  步骤上限 15 分钟。2026-12-04 的 `47281360878`、`47285763114` 就死在原来的 5 分钟上限上，
+  没跑到测试。
 - **全量在哪**：nightly 每晚全量；PR 需要全量用 `workflow_dispatch` 勾 `full-kernels`。
 
 ### FP8 Linear graph 捕获超时（2026-11-12）
