@@ -9,7 +9,6 @@ SUPPORTED_ARCHES = frozenset({"gfx936", "gfx938"})
 ARCH = "HcuGlmMoeDsaFlashMLAForCausalLM"
 OP_NAME = "hcu_glm52_gfx936_dsa_indexer"
 _MODEL = "vllm.model_executor.models.deepseek_v2:GlmMoeDsaForCausalLM"
-MTP_ARCH = "HcuGlmDsaFlashMLAMTP"
 _registered = False
 
 
@@ -22,9 +21,6 @@ def register_model():
     if ARCH in ModelRegistry.get_supported_archs():
         raise RuntimeError("GLM FlashMLA model registration has another owner")
     ModelRegistry.register_model(ARCH, _MODEL)
-    if MTP_ARCH in ModelRegistry.get_supported_archs():
-        raise RuntimeError("GLM MTP model registration has another owner")
-    ModelRegistry.register_model(MTP_ARCH, "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP")
     _registered = True
 
 
@@ -74,16 +70,8 @@ def configure(config, architecture):
     if model.hf_text_config is original:
         model.hf_text_config = selected
 
-    if speculative is not None:
-        draft = speculative.draft_model_config
-        if draft is None:
-            raise ValueError("GLM MTP draft configuration is unavailable")
-        draft_original = draft.hf_config
-        draft_selected = copy(draft_original)
-        draft_selected.architectures = [MTP_ARCH]
-        draft.hf_config = draft_selected
-        if draft.hf_text_config is draft_original:
-            draft.hf_text_config = draft_selected
+    # Preserve Core's draft architecture and model_returns_tuple contract.
+    # The stock DeepSeek MTP owner already handles the draft configuration.
 
     load = config.load_config
     if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:
