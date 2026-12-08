@@ -70,8 +70,16 @@ def configure(config, architecture):
     if model.hf_text_config is original:
         model.hf_text_config = selected
 
-    # Preserve Core's draft architecture and model_returns_tuple contract.
-    # The stock DeepSeek MTP owner already handles the draft configuration.
+    # Core's generic MTP is CLI-aware and recognized as tuple-returning by
+    # MRV1. V32's platform factory selects a different packed-cache reader.
+    if speculative is not None:
+        draft = speculative.draft_model_config
+        original_draft = draft.hf_config
+        selected_draft = copy(original_draft)
+        selected_draft.architectures = ["DeepSeekMTPModel"]
+        draft.hf_config = selected_draft
+        if draft.hf_text_config is original_draft:
+            draft.hf_text_config = selected_draft
 
     load = config.load_config
     if load.load_format in ("auto", "safetensors") and load.safetensors_load_strategy is None:
