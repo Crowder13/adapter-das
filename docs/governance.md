@@ -529,14 +529,16 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   `packaging/hcu-adapter/VERSION`）。两包版本号第二位表示线路：`0` = main 主线
   （`0.0.1+hcu.dev0`），奇数（`0.1.x`、`0.3.x`…）= sglang 发版线，偶数
   （`0.2.x`、`0.4.x`…）= vllm 发版线；拉出 release 分支时按线路定死，上游基线不再
-  编入版本号；镜像 Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
+  编入公共版本号（sglang 线的 sglang 版本只写在构建戳里，见 §7.5）；镜像
+  Dockerfile 随分支走：main 钉 `0.0.1`（主线），发版分支在
   自己的 Dockerfile 里钉具体线路版本（如 sglang 线 `0.1.0`、vllm 线 `0.2.0`）。
   互锁：hcu-adapter 依赖 `sgl-kernel==<内核公共版本>[+<平台标签>[.<戳>]]` 精确等号，
   禁止 `>=`/`~`。构建期由 `packaging/hcu-adapter/_pin.py` 从单一版本源渲染 pin：
   `packaging/build.sh` 用 setup_hip.py 编译 native 内核，并把同一个
   `DAS_PLATFORM_TAG=dtk<DTK>.torch<TORCH>`（native 扩展的 ABI 标签）和
-  `DAS_BUILD_STAMP=<时间>.g<commit>` 传给两张 wheel（渲染为
-  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>`），内核与 adapter 依赖逐字互锁；
+  `DAS_BUILD_STAMP=<时间>.g<commit>[.sglang<版本>]` 传给两张 wheel（渲染为
+  `+dtk<DTK>.torch<TORCH>.<时间>.g<commit>[.sglang<版本>]`），内核与 adapter 依赖
+  逐字互锁；
   无戳时平台标签仍保留（精确等号），只有直接 `pip wheel` 的纯 python 变体
   （测试/开发）才退回 `+hcu.<戳>` 或内核公共版本等号。
   `ci/l0_gate.py` 与 `packaging/build.sh` 双重校验。当初评估解耦的结论：单
@@ -555,6 +557,29 @@ Adapter 不保存 Plugin backend 路径，正式 registry 发布与健康检查�
   kernel 共享 `sgl_kernel`、格式规范与 conformance 单测**单源**——判别
   仍走 §0 问句，与"动机是性能"无关。
 
+
+### 7.5 分支与发版线（2026-12-08 定）
+
+与 plugin 仓 `docs/governance.md` §7 是同一笔制度，这里是本仓的落地形态：上游每出
+一个正式 tag，本仓就有一条同名 release 线 `release/sglang_v<tag>`，与 plugin 的线
+配对。
+
+| 分支 | 收什么 | 版本号（§7.4） |
+|---|---|---|
+| `main` | 唯一开发入口：行为还原、算子与路由演进、对新上游 tag 的适配；只追最新的 sglang 正式 tag | `0.0.x` |
+| `release/sglang_v<tag>` | 拉出后只收 bug 修复和不改产品行为的改动，由 reviewer 把控 | 奇数位，一条线一个：`release/sglang_v0.5.22` 是 `0.1.x`，之后的线依次取下一个未用的奇数位 |
+| vLLM 发版线 | 本节不涉及 | 偶数位 |
+
+- **拉线**与 plugin 同一时点、从各自的 main 头拉出。本线上：`sgl_kernel/version.py`
+  与 `packaging/hcu-adapter/VERSION` 按 §7.4 定死线路版本，Dockerfile 钉本线版本，
+  写入线卡 `ci/line_card.json`（字段与 plugin 相同，配套线字段是 `plugin_line`）。
+- **workflow 的上游版本**：`pr-hcu-test.yml` 与 `hcu-nightly-test.yml` 现在把
+  `SGLANG_REF` 写死在 `release/v0.5.22`。改成读线卡之前，新线上的 PR 与夜间
+  workflow 仍按 0.5.22 的上游树跑，不能当作对该线的验证。L1.5 的 binding manifest
+  已按版本备好：`tests/manifests/l15_v0522.json`、`l15_v0523.json`、`l15_v100.json`。
+- **过渡例外**：`release/sglang_v0.5.22` 继续与 main 一起维护，不补线卡。
+- **出包**：sglang 线上 `packaging/build.sh` 的构建戳末尾带 `.sglang<版本>`，取自
+  线卡，两张 wheel 同戳；main 与 vLLM 线不带。
 
 ## 算子三居地图与宿主绑定层
 

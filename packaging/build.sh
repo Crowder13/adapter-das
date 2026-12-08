@@ -88,10 +88,21 @@ TORCH_TAG="$("$PY" -c 'import re, torch; print("torch" + "".join(re.findall(r"\d
 DAS_PLATFORM_TAG="dtk${DTK_TAG}.${TORCH_TAG}"
 export DAS_PLATFORM_TAG
 
-# one stamp for both wheels: <YYMMDDHHMM>.g<commit6>; --no-stamp keeps the
-# ABI platform label but drops the per-build suffix
+# one stamp for both wheels: <YYMMDDHHMM>.g<commit6>[.sglang<version>];
+# --no-stamp keeps the ABI platform label but drops the per-build suffix.
+# The sglang part is present only on a sglang release line, where
+# ci/line_card.json names the version (governance §7.5), so a wheel name says
+# which line it belongs to.
+LINE_SGLANG=""
+if [ -f "$ROOT/ci/line_card.json" ]; then
+    LINE_SGLANG="$(sed -n 's/^.*"sglang": *"\([^"]*\)".*$/\1/p' "$ROOT/ci/line_card.json" | head -1)"
+    if [ -z "$LINE_SGLANG" ]; then
+        echo "build.sh: ci/line_card.json does not name a sglang version" >&2
+        exit 1
+    fi
+fi
 if [ "$USE_STAMP" = 1 ]; then
-    DAS_BUILD_STAMP="${DAS_BUILD_STAMP:-$(date +%y%m%d%H%M).g$(git -C "$ROOT" rev-parse --short=6 HEAD)}"
+    DAS_BUILD_STAMP="${DAS_BUILD_STAMP:-$(date +%y%m%d%H%M).g$(git -C "$ROOT" rev-parse --short=6 HEAD)${LINE_SGLANG:+.sglang${LINE_SGLANG}}}"
     export DAS_BUILD_STAMP
 else
     unset DAS_BUILD_STAMP
