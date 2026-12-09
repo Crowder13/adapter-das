@@ -69,6 +69,14 @@ def configure(config, architecture):
         ):
             raise ValueError("GLM packed FP8 MTP requires a supported Core DeepSeek draft")
 
+    if speculative is not None:
+        draft_backend = getattr(speculative, "attention_backend", None)
+        if draft_backend is not None and getattr(draft_backend, "name", draft_backend) != "FLASHMLA_SPARSE":
+            raise ValueError("GLM packed FP8 MTP requires draft FLASHMLA_SPARSE")
+        if draft_backend is None:
+            # MRV1 intentionally drops the target backend; use its public override.
+            speculative.attention_backend = config.attention_config.backend
+
     _require_provider()
     original = model.hf_config
     selected = copy(original)
