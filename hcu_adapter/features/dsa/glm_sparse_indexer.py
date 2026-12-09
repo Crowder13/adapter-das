@@ -48,8 +48,13 @@ def _register(dispatch_key):
         return scores
 
     def decode_logits(q, cache, weights, lengths, tables, schedule, max_model_len, *, compress_ratio=1):
-        if compress_ratio != 1 or q.shape[1] != 1:
-            raise RuntimeError("GLM-5.2 DSA requires one decode token per request")
+        if compress_ratio != 1:
+            raise RuntimeError("GLM DSA requires compress_ratio=1")
+        if q.shape[1] != 1:
+            return core.rocm_fp8_paged_mqa_logits_triton(
+                q, cache, weights, lengths, tables, max_model_len,
+                cache_layout="SHUFFLE",
+            )
         return paged_logits(q[:, 0], cache, weights, lengths.reshape(-1), tables, max_model_len)
 
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
@@ -81,8 +86,6 @@ def _register(dispatch_key):
         if isinstance(metadata_map, dict):
             index_metadata = metadata_map[_resolve_layer_name(prefix)]
             decode = index_metadata.decode
-            if decode is not None and (decode.requires_padding or decode.write_max_decode_len > 1):
-                raise RuntimeError("GLM-5.2 DSA requires uniform single-token decode")
             if (
                 cache.dtype != torch.uint8 or cache.ndim != 3 or cache.shape[-1] != 132
                 or (cache.shape[1] != 1 and cache.shape[1] % 16 != 0)
@@ -141,9 +144,8 @@ def prepare(layer, config):
         or layer.use_fp4_cache or layer.quant_block_size != 128 or layer.scale_fmt != "ue8m0"
         or layer.candidate_blocks is not None or layer.candidate_block_size
         or layer.candidate_write or layer.dcp_world_size != 1 or layer.use_pcp
-        or config.speculative_config is not None
     ):
-        raise ValueError("GLM-5.2 DSA requires FP8 ratio 1 without candidate blocks or speculative decoding")
+        raise ValueError("GLM DSA requires FP8 cache, ratio=1, top-k=2048, head_dim=128, quant_block_size=128, scale_fmt=ue8m0, DCP=1, no PCP and no candidate blocks or writes")
     add_indexer_split(config.compilation_config)
     _register(current_platform.dispatch_key)
 
