@@ -217,6 +217,7 @@
   "tests/adapter/test_vllm_minimax_abi.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_moe_aiter.py": "needs the host package 'vllm' (absent from the CPU job)",
   "tests/adapter/test_vllm_moe_aiter_capability.py": "no card: every test skips without a device",
+  "tests/adapter/test_vllm_pcp_kv_allgather.py": "uses CPU doubles with the vLLM 0.33 DSV4.1 host package (absent from the generic CPU job)",
   "tests/adapter/test_vllm_platform_uuid_mapping.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_post_model_load.py": "no card: every test skips without a device",
   "tests/adapter/test_vllm_sleep.py": "needs the host package 'vllm' (absent from the CPU job); run in the vllm host lane",
