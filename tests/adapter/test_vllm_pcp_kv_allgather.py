@@ -8,12 +8,9 @@ from unittest.mock import patch
 
 import pytest
 
-torch = pytest.importorskip("torch")
-pytest.importorskip("vllm.models.deepseek_v41.attention")
-
 from hcu_adapter.kernels import pcp_fork
-from vllm import distributed
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+torch = pytest.importorskip("torch")
 
 
 class Stream:
@@ -48,6 +45,8 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     # Platform discovery reads the arch even though this test uses CPU doubles.
     with patch.object(torch.cuda, "get_device_properties",
                       return_value=SimpleNamespace(gcnArchName="gfx938")):
+        attention = pytest.importorskip("vllm.models.deepseek_v41.attention")
+        distributed = pytest.importorskip("vllm.distributed")
         cls = pcp_fork.build_classes()["attention"]
     layer = cls.__new__(cls)
     torch.nn.Module.__init__(layer)
@@ -111,7 +110,7 @@ def test_pcp_gather_joins_after_q_projection(monkeypatch, use_q_rope, use_pynccl
     group = SimpleNamespace(all_gather=gather, world_size=8, device_communicator=communicator)
     monkeypatch.setattr(distributed, "get_pcp_group", lambda: group)
     monkeypatch.setattr(pcp_fork, "_forward_context", lambda: SimpleNamespace(attn_metadata=metadata))
-    monkeypatch.setattr(DeepseekV4Attention, "_prepare_and_attn", native_prepare)
+    monkeypatch.setattr(attention.DeepseekV4Attention, "_prepare_and_attn", native_prepare)
     monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_kv_rope_insert", insert, raising=False)
     monkeypatch.setattr(torch.ops._C, "fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert",
                         prepare_query, raising=False)
