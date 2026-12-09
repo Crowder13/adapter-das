@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextvars import ContextVar
 
 from hcu_adapter.features.dsv41.pcp_defaults import supports_native_pcp_defaults
 from hcu_adapter.infra import hcu_env
@@ -37,6 +38,7 @@ _forward_context_resolver = None
 _q_rope_provider = None
 _q_rope_binding = None
 _q_rope_failure = None
+_pending_pcp_kv = ContextVar('hcu_pending_pcp_kv', default=None)
 _forward_mqa_provider = None
 _kv_transfer_validator = None
 _automatic_defaults = False
@@ -470,10 +472,101 @@ def build_classes():
             forward = DeepseekV4Attention.forward
             _alloc_attn_out = DeepseekV4Attention._alloc_attn_out
 
+            def _pcp_kv_allgather_stream(self):
+                """Optional eager overlap stream supplied by the owning runner."""
+                return None
+
+            def _prepare_and_attn(self, hidden_states, qr, kv, qr_scale,
+                                  kv_score, indexer_weights, positions, attn_out):
+                prepare = super()._prepare_and_attn
+                args = (hidden_states, qr, kv, qr_scale, kv_score,
+                        indexer_weights, positions, attn_out)
+                stream = self._pcp_kv_allgather_stream()
+                if stream is None or not self.use_pcp or not kv.is_cuda:
+                    return prepare(*args)
+                metadata = _forward_context().attn_metadata
+                if not isinstance(metadata, dict):
+                    return prepare(*args)
+                swa = metadata.get(self.swa_cache_layer.prefix)
+                if (swa is None or swa.cache_slot_mapping is None
+                        or swa.cache_positions is None
+                        or self.swa_cache_layer.kv_cache.dtype != torch.uint8
+                        or torch.cuda.is_current_stream_capturing()):
+                    return prepare(*args)
+
+                from vllm.distributed import get_pcp_group
+
+                main_stream = torch.cuda.current_stream(kv.device)
+                stream.wait_stream(main_stream)
+                token = None
+                try:
+                    with torch.cuda.stream(stream):
+                        kv.record_stream(stream)
+                        group = get_pcp_group()
+                        source = kv.contiguous()
+                        communicator = getattr(group, 'device_communicator', None)
+                        pynccl = getattr(communicator, 'pynccl_comm', None)
+                        if pynccl is None or pynccl.disabled:
+                            gathered = group.all_gather(source, dim=0)
+                        else:
+                            # Keep the launch on the prefetch stream so the
+                            # process group does not add another stream wait.
+                            gathered = source.new_empty(
+                                (source.shape[0] * group.world_size, *source.shape[1:])
+                            )
+                            pynccl.all_gather(gathered, source, stream=stream)
+                    token = _pending_pcp_kv.set((self, kv, gathered, stream))
+                    result = prepare(*args)
+                    if _pending_pcp_kv.get() is not None:
+                        raise RuntimeError("Native PCP attention did not consume its KV prefetch")
+                    return result
+                finally:
+                    if token is None or _pending_pcp_kv.get() is not None:
+                        main_stream.wait_stream(stream)
+                    if token is not None:
+                        _pending_pcp_kv.reset(token)
+
+            def _insert_prefetched_packed_kv(self, q, kv, positions, swa, cache_kv):
+                # Same two packed-cache operations as Core PCP: commit all
+                # cache rows, then prepare only the rank-local query rows.
+                cache = self.swa_cache_layer.kv_cache
+                cos_sin = self.rotary_emb.cos_sin_cache
+                torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                    cache_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
+                    cos_sin, swa.block_size, None, self.kv_mxfp8,
+                )
+                pad_to = (
+                    0 if self.accepts_unnormed_unroped_query
+                    and self.n_local_heads == self.padded_heads else self.padded_heads
+                )
+                out = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                    q, kv, cache.view(cache.shape[0], -1), swa.slot_mapping[:0],
+                    positions, cos_sin, pad_to, self.eps, swa.block_size, False,
+                    self.kv_mxfp8, not self.accepts_unnormed_unroped_query,
+                    self.accepts_unnormed_unroped_query,
+                )
+                return q if pad_to == 0 else out
+
             def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
                 if _q_rope_failure is not None:
                     raise PcpAttentionError(_q_rope_failure)
                 native = super()._fused_qnorm_rope_kv_insert
+                gathered_kv = None
+                pending = _pending_pcp_kv.get()
+                if pending is not None and pending[0] is self:
+                    _, source, gathered_kv, stream = pending
+                    if source is not kv:
+                        raise RuntimeError("PCP KV prefetch does not match this insertion")
+                    current = torch.cuda.current_stream(kv.device)
+                    current.wait_stream(stream)
+                    gathered_kv.record_stream(current)
+                    _pending_pcp_kv.set(None)
+
+                    def native(q, kv, positions, metadata):
+                        swa = metadata[self.swa_cache_layer.prefix]
+                        return self._insert_prefetched_packed_kv(
+                            q, kv, positions, swa, gathered_kv,
+                        )
                 if ((self._initialize_q_rope is None and self._prepare_q_rope is None)
                         or not self.use_pcp or self.kv_mxfp8
                         or self.kv_cache_torch_dtype != torch.uint8
@@ -507,7 +600,8 @@ def build_classes():
                 from vllm.distributed import get_pcp_group
 
                 # Preserve the Core PCP KV-collective order and original RoPE table.
-                gathered_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
+                if gathered_kv is None:
+                    gathered_kv = get_pcp_group().all_gather(kv.contiguous(), dim=0)
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                     gathered_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
                     cos_sin, swa.block_size, None, self.kv_mxfp8,
