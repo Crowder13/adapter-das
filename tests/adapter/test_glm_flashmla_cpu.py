@@ -116,3 +116,34 @@ def test_selected_draft_registry_source_avoids_platform_v32_owner(monkeypatch):
         packed_bytes = rows * (512 + 4 * 4 + 64 * 2)
         assert packed_bytes == rows * 656
         assert packed_bytes % 576 != 0 or packed_bytes // 576 != rows
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mrv1_draft_keeps_packed_flashmla_backend(monkeypatch, explicit):
+    import ast
+    import os
+    from dataclasses import make_dataclass, replace
+    if not os.environ.get("VLLM_TARGET_ROOT"):
+        pytest.skip("requires explicit Core checkout")
+    cfg = config()
+    hf = NS(architectures=["DeepseekV32MTPModel"])
+    spec = NS(method="mtp", num_speculative_tokens=3,
+        draft_model_config=NS(hf_config=hf, hf_text_config=hf),
+        attention_backend="FLASHMLA_SPARSE" if explicit else None,
+        moe_backend=None, kv_cache_dtype=None)
+    cfg.speculative_config = spec
+    monkeypatch.setattr(glm_flashmla, "_require_provider", lambda: None)
+    glm_flashmla.configure(cfg, "gfx936")
+    path = Path(os.environ["VLLM_TARGET_ROOT"]) / "vllm/v1/spec_decode/llm_base_proposer.py"
+    fn = next(n for n in ast.walk(ast.parse(path.read_text()))
+        if isinstance(n, ast.FunctionDef) and n.name == "_create_draft_vllm_config")
+    fn.returns = None
+    namespace = {"replace": replace}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
+    Attention = make_dataclass("Attention", ["backend"])
+    Config = make_dataclass("Config", ["attention_config"])
+    original = Config(Attention("FLASHMLA_SPARSE"))
+    result = namespace[fn.name](NS(speculative_config=spec, vllm_config=original))
+    assert result.attention_config.backend == "FLASHMLA_SPARSE"
+    assert result.attention_config is not original.attention_config
+    assert original.attention_config.backend == "FLASHMLA_SPARSE"
