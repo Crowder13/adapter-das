@@ -30,15 +30,15 @@ bash packaging/build.sh        # 架构沿用镜像自带的 AMDGPU_TARGETS 完�
 triton/torch 档）。产物（同一个 build 标签）：
 
 ```text
-dist/sgl_kernel-0.0.0+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-cp312-cp312-linux_x86_64.whl
-dist/hcu_adapter-0.5.22+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-py3-none-any.whl
+dist/sgl_kernel-0.0.1+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-cp312-cp312-linux_x86_64.whl
+dist/hcu_adapter-0.0.1+dtk2610.torch2130.<YYMMDDHHMM>.g<commit6>-py3-none-any.whl
 ```
 
 内核 wheel 的平台 tag 随构建 python 版本变化（上例 py3.12）。adapter 的元数据
 精确依赖同标签内核，两张必须成对安装：
 
 ```text
-Requires-Dist: sgl-kernel ==0.0.0+dtk2610.torch2130.<同戳>
+Requires-Dist: sgl-kernel ==0.0.1+dtk2610.torch2130.<同戳>
 ```
 
 HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能经已缓存的
@@ -49,12 +49,23 @@ HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能�
 `--hisparse-only`、旧包/旧 helper 缓存及缺失 checkout helper；build API doubles
 只证明构建入口的来源与参数，不能替代真实 HIP 编译或配套 wheel 验证。
 
+普通 HIP 构建也产出 `sgl_kernel/dsv41_int8_ops*.so`。此扩展链接 DTK 的
+`libhipblaslt.so.0`，并使用独立的 `hcu_dsv41_int8` dispatcher 命名空间，
+可与 `native_ops` 共存。vLLM 插件通过 `hcu_adapter.kernels.dsv41_int8_cpp.try_projection`
+调用，原有 `HCU_DSV41_WOA_SGLANG_INT8` 开关仍默认关闭。
+
+开发时如果 `PYTHONPATH` 把 checkout 排在 wheel 前面，Python 会选择 checkout 的
+`sgl_kernel`。要在这种模式下运行可选 HIP 路径，请从同一 checkout 执行
+`python setup_hip.py build_ext --inplace`，将扩展生成在被选中的包目录内。
+缺少扩展或运行库、设备或张量不满足准入时，调用方继续使用已有的投影实现。
+HIP 量化保留原候选的 `roundf`（ties away from zero）和 `1e-10` absmax 下限。
+
 ## 3. 版本与戳规则
 
 | 项 | 来源 | main 当前值 |
 |---|---|---|
-| 内核基线 | `sgl_kernel/version.py` 的 `__version__` | `0.0.0+hcu.dev0` |
-| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.5.22+hcu.1` |
+| 内核基线 | `sgl_kernel/version.py` 的 `__version__` | `0.0.1+hcu.dev0` |
+| adapter 基线 | `packaging/hcu-adapter/VERSION` | `0.0.1+hcu.dev0` |
 | 平台标签 | `dtk<DTK_VER>.torch<torch 主三段数字>` | `dtk2610.torch2130` |
 | 构建戳 | `git rev-parse --short=6 HEAD` + 当前时间 | `<YYMMDDHHMM>.g<commit6>` |
 
@@ -66,7 +77,7 @@ HiSparse 构建 helper 必须按当前 checkout 的文件路径加载，不能�
 直接 `pip wheel`（测试/开发用的纯 python 变体，不走 `setup.py` 的 native 路径）
 没有平台标签，仍渲染 `+hcu.<戳>`。
 
-基线在 main 上不固定（内核 `0.0.0+hcu.dev0`），拉 release 分支时定死；
+基线在 main 上不固定（内核 `0.0.1+hcu.dev0`），拉 release 分支时定死；
 重配对上游时改对应文件即可。
 
 固定戳（复现某次构建）：
@@ -84,11 +95,11 @@ bash packaging/build.sh --no-stamp
 去掉时间/commit 后缀，保留 ABI 平台标签：
 
 ```text
-dist/sgl_kernel-0.0.0+dtk2610.torch2130-cp312-cp312-linux_x86_64.whl
-dist/hcu_adapter-0.5.22+dtk2610.torch2130-py3-none-any.whl
+dist/sgl_kernel-0.0.1+dtk2610.torch2130-cp312-cp312-linux_x86_64.whl
+dist/hcu_adapter-0.0.1+dtk2610.torch2130-py3-none-any.whl
 ```
 
-此时 adapter 仍钉精确版本 `sgl-kernel==0.0.0+dtk2610.torch2130`（不是公共版本
+此时 adapter 仍钉精确版本 `sgl-kernel==0.0.1+dtk2610.torch2130`（不是公共版本
 等号，避免装到不同平台或不同 build 的内核）。
 
 ## 5. 安装
@@ -106,8 +117,9 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
 - 三个 extra 的分工：`sglang-runtime` 官方 sglang 运行时、`sglang-diffusion`
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
-  （aiter/flash_attn/deepgemm 等内核）、`hcu-runtime-serve`（vllm/tilelang/
-  lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/torchaudio）。
+  （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
+  （vllm/tilelang/lmcache/mooncake/nixl）、`hcu-runtime-aux`（torchvision/
+  torchaudio）。
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是
@@ -154,6 +166,10 @@ main 线的 nightly 由
 阶段执行，发布流程不重复）；`workflow_dispatch` 只构建并保留 artifact，
 不推 nightly。workflow 在 DTK 容器里先从 nightly 归档补装 python 侧唯一缺件
 `torch==2.13.0`（其余编译依赖由 build.sh 兜底补装），再跑
-`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源统一由
-main 承担：release 线不自动上源，其 workflow 只在手动 `workflow_dispatch` 时
-按同一套 `DAS_BUILD_STAMP` 戳构建并保留 artifact，不做上传后版本改写。
+`packaging/build.sh`（native 编译，架构取 `AMDGPU_TARGETS`）。打包上源按线路
+各自承担：main 分支 push 上传 0.0.x；发版线（sglang 0.1.x / vllm 0.2.x）在
+各自分支 push 时上传对应线路的包。镜像侧
+[nightly-image.yml](../.github/workflows/nightly-image.yml) 同样从触发分支构建
+（`workflow_dispatch` 的 ref 即分支）：main 的 Dockerfile 钉 `0.0.1`（主线），
+发版分支自带只含本线路镜像的 workflow 副本，Dockerfile 钉线路具体版本（如
+`0.1.0`）。手动触发 wheel 构建只保留 artifact，不做上传后版本改写。

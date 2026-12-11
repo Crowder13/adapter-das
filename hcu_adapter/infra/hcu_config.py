@@ -111,13 +111,13 @@ BACKEND_CATALOG = {
         },
         "summary": "SGLang from-import alias propagation",
         "backends": {
-            "stock": {
-                "status": "production",
-                "note": "Official full namespace scan"
-            },
             "fast": {
-                "status": "candidate",
-                "note": "Known source fingerprint; CPython CPU identity scan; semantic fallback"
+                "status": "production",
+                "note": "CPython CPU identity scan behind the known source fingerprint; falls back to stock when unsupported"
+            },
+            "stock": {
+                "status": "validated",
+                "note": "Official full namespace scan; rollback path"
             }
         }
     },
@@ -296,6 +296,11 @@ BACKEND_CATALOG = {
             "stock": {"status": "candidate", "note": "Explicit startup comparison: preserve unfused prefill and original static selector"},
         },
     },
+    "vllm_minimax_m3_sparse_decode": {
+        "var": None, "summary": "M3 HCU one-stage sparse decode launch",
+        "backends": {"native-one-stage": {"status": "candidate",
+            "note": "Core math retained; exact AST; GPU numeric/Graph/model gates pending."}},
+    },
     "vllm_minimax_qknorm_abi": {
         "var": None,
         "summary": "vLLM MiniMax fused qknorm native ABI compatibility",
@@ -358,7 +363,8 @@ BACKEND_CATALOG = {
         "var": None,
         "summary": "MLA HiCache byte transfers through device pointer tables and pinned host memory",
         "backends": {
-            "triton": {"status": "candidate", "note": "Layer-first and page-first MLA transfers; model validation pending"},
+            "cpp": {"status": "candidate", "note": "Native AOT kvcacheio transfer.cu (upstream sgl-kernel) for layer-first and page-first MLA transfers"},
+            "triton": {"status": "candidate", "note": "Legacy byte-addressed Triton path retained in kvcacheio_triton.py"},
         },
     },
     "sglang_mla_sparse": {
@@ -814,6 +820,16 @@ BACKEND_CATALOG = {
                 "status": "candidate",
                 "note": "FA 保留官方后端标识，packed varlen 走 DTK FA2；显式 FA2 的 dense 与 packed 均走 DTK。"
                         "vendor_fa 快关恢复 FA 上游选路并拒绝显式 FA2。",
+            },
+        },
+    },
+    "diffusion_sol_attn": {
+        "var": None,
+        "summary": "SGLang Diffusion Sol-Attn DAS 后端",
+        "backends": {
+            "triton": {
+                "status": "candidate",
+                "note": "gfx936 BF16、head dim 128。显式 sol_attn 选择 DAS Triton，dense 步和层使用 DTK FA2。",
             },
         },
     },

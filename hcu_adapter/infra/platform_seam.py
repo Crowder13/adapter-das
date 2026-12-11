@@ -109,13 +109,19 @@ def _install_gfx_probe_guard(_common):
         return False
 
     targets = [_pkg, _c]
+    try:
+        from sglang.srt.utils import device as _d  # noqa: PLC0415
+    except ImportError:
+        _d = None
+    if _d is not None and _d not in targets:
+        targets.append(_d)
     if _common is not None and _common not in targets:
         targets.append(_common)
     for target in targets:
         for _name in list(vars(target)):
             if _name.startswith("is_gfx") and _name.endswith("_supported"):
                 setattr(target, _name, _false)
-    LOG.warning(
+    LOG.info(
         "HCU adapter: gcn arch probes (is_gfx*) guarded to False"
         " (early-import safe under partitioned visibility)"
     )
@@ -143,18 +149,36 @@ def _replace_version_gates(common, pkg):
     callers). Returns the replaced names.
     """
 
-    def _false():
+    def _false(*_args, **_kwargs):
         return False
 
     check = getattr(common, "_check_cuda_device_version", None)
     if check is None:
         return []
     import functools as _ft
+    import types as _types
+
+    # Guard _check_cuda_device_version itself too so any indirect or newly added
+    # wrapper calling it on HCU (torch.version.cuda is None) returns False
+    # instead of raising AttributeError('NoneType' has no attribute 'split').
+    common._check_cuda_device_version = _false
 
     names = []
     for name in list(vars(common)):
+        if name == "_check_cuda_device_version":
+            continue
         inner = getattr(getattr(common, name), "__wrapped__", None)
-        if isinstance(inner, _ft.partial) and inner.func is check:
+        is_partial_gate = isinstance(inner, _ft.partial) and inner.func is check
+        # sglang v1.0.0 replaced lru_cache(partial(_check_cuda_device_version, ...))
+        # with @lru_cache def is_sm90_supported(): return _check_cuda_device_version(...)
+        is_def_gate = (
+            isinstance(inner, _types.FunctionType)
+            and (
+                "_check_cuda_device_version" in inner.__code__.co_names
+                or "_check_cuda_device_version" in inner.__code__.co_freevars
+            )
+        )
+        if is_partial_gate or is_def_gate:
             setattr(common, name, _false)
             names.append(name)
     if pkg is not None:
@@ -313,7 +337,7 @@ def install():
         LOG.warning(
             "HCU adapter: platform semantics=%r (legacy adapter route;"
             " set HCU_PLATFORM_SEMANTICS=cuda for the §0.5 is_cuda route)",
-            sem,
+            sem, extra={"once_per_service": True},
         )
         # legacy hip 路线也要装 gcn 探针守卫：torch.version.hip 真值分支下
         # is_gfx*_supported 会裸调 get_device_properties(0)，卡分区可见性
@@ -550,7 +574,7 @@ def install():
     if _device is not None:  # v0.5.22: no utils/device module (review #98)
         _gates += _replace_version_gates(_device, _pkg_utils)
     if _gates:
-        LOG.warning(
+        LOG.info(
             "HCU adapter: %d CUDA version gates -> False (common + utils"
             " package namespaces; e.g. %s)",
             len(_gates),
@@ -621,7 +645,7 @@ def install():
     _rebind_stale_is_cuda(_hcu_is_cuda, registry)
     if torch.version.hip:
         _install_ar_hw_truth(registry)
-    LOG.warning(
+    LOG.info(
         "HCU adapter: platform semantics seam installed "
         "(sglang answers CUDA; hw layers stay HIP-truthful)"
     )

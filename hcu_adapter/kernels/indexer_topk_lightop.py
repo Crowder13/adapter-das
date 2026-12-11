@@ -15,10 +15,10 @@ import triton.language as tl
 from .indexer_topk_post_triton import _supported_device
 
 
-@triton.jit
+# Eager prefill widths follow live KV and must share compiled kernels.
+@triton.jit(do_not_specialize=['WIDTH', 'PITCH', 'XROW'])
 def _topk_native_scores(X, Scores, Lengths, Offsets,
-                        WIDTH: tl.constexpr, PITCH: tl.constexpr,
-                        XROW: tl.constexpr, BLOCK: tl.constexpr):
+                        WIDTH, PITCH, XROW, BLOCK: tl.constexpr):
     row, block = tl.program_id(0).to(tl.int64), tl.program_id(1)
     col = block * BLOCK + tl.arange(0, BLOCK)
     value = tl.load(X + row * XROW + col, col < WIDTH, other=-float('inf'))
@@ -37,10 +37,9 @@ def _topk_native_scores(X, Scores, Lengths, Offsets,
         tl.store(Offsets + row, 0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=['WIDTH', 'PITCH', 'XROW'])
 def _topk_live_scores(X, Ends, Scores, Offsets,
-                      WIDTH: tl.constexpr, PITCH: tl.constexpr,
-                      XROW: tl.constexpr, BLOCK: tl.constexpr):
+                      WIDTH, PITCH, XROW, BLOCK: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     length = tl.minimum(tl.load(Ends + row), WIDTH)
     if tl.program_id(1) == 0:
@@ -59,9 +58,15 @@ def _topk_live_scores(X, Ends, Scores, Offsets,
 
 
 @triton.jit
+def _radix_key(value):
+    bits = value.to(tl.uint32, bitcast=True)
+    key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+    return tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key).to(tl.uint32)
+
+
+@triton.jit(do_not_specialize=['WIDTH', 'XROW'])
 def _topk_native_output(X, Indices, Starts, Ends, Out,
-                        WIDTH: tl.constexpr, XROW: tl.constexpr,
-                        K: tl.constexpr):
+                        WIDTH, XROW, K: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, K)
     idx = tl.load(Indices + row * K + lane)
@@ -72,9 +77,7 @@ def _topk_native_output(X, Indices, Starts, Ends, Out,
         ordered = tl.sort(tl.where(invalid, 2147483647, idx), descending=False)
         result = tl.where(ordered == 2147483647, -1, ordered - start)
     else:
-        bits = value.to(tl.uint32, bitcast=True)
-        key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-        key = tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key)
+        key = _radix_key(value)
         key = tl.where(invalid, 0, key).to(tl.uint32)
         # This installed Triton exposes scalar sort, but no key/value sort.
         # Keep the complete FP32 rank and int32 index in a uint64 sort key.
@@ -93,6 +96,18 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
     uninitialized. Those prefixes use the native ragged Top512/1024/2048 ABI
     at any positive storage width and follow current device lengths on replay.
     """
+    indices = select_topk_candidates(logits, starts, ends, k, valid_lengths=valid_lengths)
+    if indices is None:
+        return None
+    rows, width = logits.shape
+    out = torch.empty_like(indices)
+    _topk_native_output[(rows,)](logits, indices, starts, ends, out,
+        width, logits.stride(0), k, num_warps=4)
+    return out
+
+
+def select_topk_candidates(logits, starts, ends, k, *, valid_lengths=None):
+    """Return absolute, unordered native candidates before output translation."""
     if (torch.version.hip is None or not logits.is_cuda or logits.ndim != 2
             or logits.dtype != torch.float32 or logits.stride(1) != 1
             or k not in ((512, 1024, 2048) if valid_lengths is not None else (512,))
@@ -116,13 +131,12 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
     except ImportError:
         return None
     rows, width = logits.shape
-    pitch = triton.cdiv(width, 4) * 4
+    pitch = max(k, triton.cdiv(width, 4) * 4)
     scores = torch.empty((rows, pitch), dtype=torch.float32, device=logits.device)
     lengths = (torch.empty((rows,), dtype=torch.int32, device=logits.device)
                if valid_lengths is None else valid_lengths)
     offsets = torch.empty_like(lengths)
     indices = torch.empty((rows, k), dtype=torch.int32, device=logits.device)
-    out = torch.empty_like(indices)
     if valid_lengths is None:
         _topk_native_scores[(rows, triton.cdiv(pitch, 4096))](
             logits, scores, lengths, offsets,
@@ -133,9 +147,7 @@ def select_topk(logits, starts, ends, k, *, valid_lengths=None):
             logits, lengths, scores, offsets,
             width, pitch, logits.stride(0), 4096, num_warps=4)
     topk_transform_ragged_v2(scores, lengths, out_offsets=offsets, out_indices=indices)
-    _topk_native_output[(rows,)](logits, indices, starts, ends, out,
-        width, logits.stride(0), k, num_warps=4)
-    return out
+    return indices
 
 
 @triton.jit
@@ -149,11 +161,9 @@ def _indexpool_top511_output(X, Indices, Lengths, Out,
     value = tl.load(X + row * XROW + idx.to(tl.int64), in_prefix,
                     other=-float('inf'))
     valid = in_prefix & (value != -float('inf'))
-    bits = value.to(tl.uint32, bitcast=True)
-    key = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
-    # Match FP32 comparisons: signed zeros tie, and NaNs precede +inf.
-    key = tl.where((bits & 0x7fffffff) == 0, 0x80000000, key)
-    key = tl.where((bits & 0x7fffffff) > 0x7f800000, 0xffffffff, key).to(tl.uint32)
+    # IndexPool treats signed zeros as a tie.
+    key = _radix_key(value)
+    key = tl.where(key == 0x7fffffff, 0x80000000, key).to(tl.uint32)
     # Native output is unordered. Retain complete FP32 rank and choose lower
     # logical IDs at equal scores before dropping the worst of512 candidates.
     packed = (key.to(tl.uint64) << 32) | (~idx.to(tl.uint32)).to(tl.uint64)

@@ -33,6 +33,7 @@ LOG = logging.getLogger("hcu.adapter")
 
 # canonical name -> (what gets blocked, opt-in env that re-enables it)
 SWITCHES = {
+    "glm4_linear_nn": ("GLM4 BF16 Linear NN layout; fresh-process Core fallback", None),
     "vllm_hisparse": ("Explicit Core033 HiSparse provider; startup refusal without fallback", None),
     "hy4_mooncake_grouping_reuse": ("Plugin invocation-local Mooncake grouping; native builder fallback", None),
     "hy4_prefill_workspace": ("Plugin PCP KV workspace coalescing; startup-only native builder fallback", None),
@@ -63,6 +64,7 @@ SWITCHES = {
 
     "qsa_mqa": ("QSA MQA BoltOPs dispatch (falls back to Torch reference)", None),
     "vllm_minimax_prefill": ("MiniMax Plugin prefill fusion; startup veto retains the stock composition", None),
+    "vllm_minimax_m3_sparse_decode": ("M3 HCU sparse decode one-stage compatibility; disabling rejects launch", None),
     "vllm_minimax_qknorm_abi": ("vLLM MiniMax fused native ABI bridge; disabling rejects old ABI", None),
     "vllm_sparse_indexer": ("vLLM C4 indexer public OOT compatibility; fresh-process stock fallback", "HCU_VLLM_SPARSE_INDEXER_IMPL"),
     "vllm_mhc": ("vLLM official Torch/AITER mHC compatibility registration (startup only)", "HCU_VLLM_MHC_IMPL"),
@@ -140,5 +142,5 @@ def log_state():
                 " (registered: %s)", unknown, sorted(SWITCHES)
             )
         LOG.warning(
-            "HCU adapter: kill switches ACTIVE: %s", ", ".join(off)
+            "HCU adapter: kill switches ACTIVE: %s", ", ".join(off), extra={"once_per_service": True}
         )
