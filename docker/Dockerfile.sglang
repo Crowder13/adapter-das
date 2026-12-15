@@ -102,13 +102,12 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
 # 官方 sglang 零修改；--no-deps 是策略：依赖由 adapter extras 提供，避免解析 CUDA-only 包。
-ARG SGLANG_EXTRA_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
-ARG SGLANG_TRUSTED_HOST=mirrors.cloud.tencent.com
+ARG SGLANG_INDEX_URL=https://pypi.org/simple/
 RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
     SGLANG_VERSION="${LINE_VERSION%%.dev*}"; \
     [ -n "${SGLANG_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
     HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
-        --extra-index-url "${SGLANG_EXTRA_INDEX_URL}" --trusted-host "${SGLANG_TRUSTED_HOST}" \
+        --index-url "${SGLANG_INDEX_URL}" \
         "sglang==${SGLANG_VERSION}"
 
 # tvm-ffi dlpack 附加库一次性预热；必须带 none，否则 builder 自繁殖（docs/image-dtk2610.md §3）
