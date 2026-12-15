@@ -114,10 +114,9 @@ RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"
 # 官方 engine 探的是 dist 名 sglang-kernel，本包 dist 名是 sgl-kernel → 跳过版本探针
 ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 
-# plugin 公共版本与 sglang 线对齐：release 线等于 SGLANG_VERSION；main 为 <SGLANG_VERSION>.dev0
-ARG PLUGIN_VERSION=0.5.22
+# plugin 公共版本与 sglang 版本一致，直接复用 SGLANG_VERSION
 RUN pip install --no-cache-dir --no-deps \
-    "hcu_sglang_plugin==${PLUGIN_VERSION}"
+    "hcu_sglang_plugin==${SGLANG_VERSION}"
 
 # 构建完成后移除内网 pip 源，避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
