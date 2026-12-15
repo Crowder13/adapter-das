@@ -69,6 +69,7 @@ RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
 # 构建 context 必须是仓库根目录（下面的 COPY 依赖 VERSION 文件）。
 ARG ADAPTER_VERSION=
 COPY packaging/hcu-adapter/VERSION /tmp/hcu-adapter-version
+COPY ci/line_version /tmp/line-version
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
@@ -101,10 +102,12 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
 
 # 官方 sglang 零修改；--no-deps 是策略：依赖由 adapter extras 提供，避免解析 CUDA-only 包。
-ARG SGLANG_VERSION=1.0.0
 ARG SGLANG_EXTRA_INDEX_URL=https://mirrors.cloud.tencent.com/pypi/simple/
 ARG SGLANG_TRUSTED_HOST=mirrors.cloud.tencent.com
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
+RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
+    SGLANG_VERSION="${LINE_VERSION%%.dev*}"; \
+    [ -n "${SGLANG_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
         --extra-index-url "${SGLANG_EXTRA_INDEX_URL}" --trusted-host "${SGLANG_TRUSTED_HOST}" \
         "sglang==${SGLANG_VERSION}"
 
@@ -114,9 +117,10 @@ RUN HCU_ADAPTER_HOST=none python3 -c "import tvm_ffi"
 # 官方 engine 探的是 dist 名 sglang-kernel，本包 dist 名是 sgl-kernel → 跳过版本探针
 ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 
-# plugin 公共版本与 sglang 版本一致，直接复用 SGLANG_VERSION
-RUN pip install --no-cache-dir --no-deps \
-    "hcu_sglang_plugin==${SGLANG_VERSION}"
+# 插件版本与 ci/line_version 保持一致
+RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
+    [ -n "${LINE_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
+    pip install --no-cache-dir --no-deps "hcu_sglang_plugin==${LINE_VERSION}"
 
 # 构建完成后移除内网 pip 源，避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
