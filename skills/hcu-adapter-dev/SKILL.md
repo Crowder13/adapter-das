@@ -43,6 +43,9 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 BW1000 非量化 AITER EP：Qwen3-VL-30B-A3B-Instruct 为 EP2、128/64 专家、
 H2048/N768。BW1000 复测服务真实生成通过，HumanEval 0–99 为 97/100，
 请求错误和截断均为 0；这是文本子集实测，不代表多模态或 164 题成绩。
+MiniMax-M2.5 BF16 为 EP8、256/32 专家、H3072/N1536。
+真实生成通过，HumanEval 0–99 为 94/100（历史 95/100），请求错误 0、
+截断 5。即使请求 `enable_thinking=false`，100 题仍均有 reasoning。
 只验证显式 AITER、BF16 SiLU、top8、DP/PCP/SP=1 的原配方。复用 Core 的
 placement 和已有 `das_hcu_aiter_ep4` 注册入口，不维护第二份按 rank 缓存的掩码。
 Core 掩码含末尾哨兵，gfx936 在 raw layout 查询及执行边界均只计真实专家，

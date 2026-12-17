@@ -225,7 +225,7 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     assert envs.VLLM_MOE_SKIP_PADDING
 
 
-@pytest.mark.parametrize("size,experts,hidden,width", [(2, 128, 2048, 768)])
+@pytest.mark.parametrize("size,experts,hidden,width", [(2, 128, 2048, 768), (8, 256, 3072, 1536)])
 def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, width):
     parallel = replace(
         FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
