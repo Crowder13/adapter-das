@@ -319,6 +319,13 @@ def build():
                 native = select_topk(logits, starts, ends, k, valid_lengths=valid_lengths)
                 if native is not None:
                     return native
+                if valid_lengths is None and rows >= 2 and k == 512 and 32768 < width < 2**31:
+                    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import (
+                        select_wide_prefill_topk,
+                    )
+                    wide = torch.empty((rows, k), dtype=torch.int32, device=logits.device)
+                    if select_wide_prefill_topk(logits, starts, ends, wide, bounded=False):
+                        return wide
             if valid_lengths is not None:
                 columns = torch.arange(width, device=logits.device)
                 logits.masked_fill_(columns[None, :] >= valid_lengths[:, None], -float('inf'))
