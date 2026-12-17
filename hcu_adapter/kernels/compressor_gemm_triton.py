@@ -162,30 +162,31 @@ def bf16_to_fp32_mm(x, weight):
         raise ValueError('Unsupported compressor BF16->FP32 GEMM contract')
     m, k = x.shape
     n = weight.shape[0]
-    if m <= 256:
-        bm, bn, bk = 32, 64, 64
-        part = torch.empty((SPLIT_K, m, n), dtype=torch.float32, device=x.device)
-        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
-        _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, SPLIT_K)](
-            x, weight, part, m, n, k,
-            x.stride(0), 1, weight.stride(0),
-            BM=bm, BN=bn, BK=bk, SPLIT_K=SPLIT_K,
-            num_warps=4, matrix_instr_nonkdim=16,
-        )
-        _splitk_reduce_fp32_kernel[(m, n // 128)](
-            part, out, m, n, SPLIT_K=SPLIT_K, BN=128, num_warps=2,
-        )
-        return out
+    # Triton launches on the current device, independently of the allocation device.
     with torch.cuda.device(x.device):
+        if m <= 256:
+            bm, bn, bk = 32, 64, 64
+            part = torch.empty((SPLIT_K, m, n), dtype=torch.float32, device=x.device)
+            out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+            _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, SPLIT_K)](
+                x, weight, part, m, n, k,
+                x.stride(0), 1, weight.stride(0),
+                BM=bm, BN=bn, BK=bk, SPLIT_K=SPLIT_K,
+                num_warps=4, matrix_instr_nonkdim=16,
+            )
+            _splitk_reduce_fp32_kernel[(m, n // 128)](
+                part, out, m, n, SPLIT_K=SPLIT_K, BN=128, num_warps=2,
+            )
+            return out
         result = _prefill_hipblaslt(x, weight)
         if result is not None:
             return result
-    bm, bn, bk, group_m = 128, 128, 64, 8
-    out = torch.empty((m, n), dtype=torch.float32, device=x.device)
-    _bf16_fp32_prefill_kernel[(triton.cdiv(m, bm) * (n // bn),)](
-        x, weight, out, m, n, k,
-        x.stride(0), 1, weight.stride(0), out.stride(0),
-        BM=bm, BN=bn, BK=bk, GROUP_SIZE_M=group_m,
-        num_warps=8, num_stages=2, matrix_instr_nonkdim=16,
-    )
-    return out
+        bm, bn, bk, group_m = 128, 128, 64, 8
+        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+        _bf16_fp32_prefill_kernel[(triton.cdiv(m, bm) * (n // bn),)](
+            x, weight, out, m, n, k,
+            x.stride(0), 1, weight.stride(0), out.stride(0),
+            BM=bm, BN=bn, BK=bk, GROUP_SIZE_M=group_m,
+            num_warps=8, num_stages=2, matrix_instr_nonkdim=16,
+        )
+        return out

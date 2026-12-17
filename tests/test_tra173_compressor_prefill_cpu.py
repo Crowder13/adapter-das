@@ -3,7 +3,7 @@
 """CPU contracts for TRA-173 Prefill BF16->FP32 compressor Triton GEMM."""
 
 import ast
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 import importlib.util
 import json
@@ -61,6 +61,7 @@ class _FakeTensor:
 def _load_under_stub(
     *,
     hip="6.0",
+    devices=None,
     gcn_arch="gfx938:sramecc+:xnack-",
     grad_enabled=False,
     autocast_enabled=False,
@@ -88,6 +89,8 @@ def _load_under_stub(
 
         def __getitem__(self, grid):
             def _launcher(*args, **kwargs):
+                if devices is not None:
+                    devices.append(("launch", fake_torch.cuda.current_device()))
                 launches.append((self.fn.__name__, tuple(grid), args, kwargs))
 
             return _launcher
@@ -104,6 +107,8 @@ def _load_under_stub(
 
     def _empty(shape, dtype=None, device=None):
         t = _FakeTensor(shape, dtype=dtype, device=device, is_cuda=True)
+        if devices is not None:
+            devices.append(("alloc", fake_torch.cuda.current_device()))
         allocs.append((tuple(shape), dtype, device))
         return t
 
@@ -396,6 +401,41 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'HIP launch'):
                 mod.bf16_to_fp32_mm(x, w)
             self.assertEqual(launches, [])
+
+    @patch.dict(os.environ, {"VLLM_BATCH_INVARIANT": "0"})
+    def test_non_current_device_fallback_and_restore(self):
+        devices = []
+        mod, _, _, Tensor, cleanup = _load_under_stub(devices=devices)
+        self.addCleanup(cleanup)
+        current = 0
+
+        @contextmanager
+        def switch(dev):
+            nonlocal current
+            previous, current = current, dev.index
+            try:
+                yield
+            finally:
+                current = previous
+
+        mod.torch.cuda.device = switch
+        mod.torch.cuda.current_device = lambda: current
+        dev = SimpleNamespace(index=1)
+        weight = Tensor((512, 5120), device=dev)
+        for mode, rows in (("missing", 257), ("disabled", 257), ("other_device", 257),
+                           ("split_k", 256)):
+            devices.clear()
+            provider = None if mode == "missing" else (0, Mock())
+            enabled = "0" if mode == "disabled" else "1"
+            with self.subTest(mode=mode), patch.dict(os.environ, {
+                "VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT": enabled,
+            }), patch.object(mod, "_hipblaslt_module", return_value=provider) as load:
+                mod.bf16_to_fp32_mm(Tensor((rows, 5120), device=dev), weight)
+                count = 2 if rows <= 256 else 1
+                self.assertEqual(devices, [("alloc", 1)] * count + [("launch", 1)] * count)
+                self.assertEqual(current, 0)
+                if mode in ("disabled", "split_k"):
+                    load.assert_not_called()
 
     def test_decode_splitk_and_prefill_dispatch_contracts(self):
         old_env = os.environ.get("VLLM_BATCH_INVARIANT")
