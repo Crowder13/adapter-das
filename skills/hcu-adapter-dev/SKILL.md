@@ -48,8 +48,9 @@ MiniMax-M2.5 BF16 为 EP8、256/32 专家、H3072/N1536。
 截断 5。即使请求 `enable_thinking=false`，100 题仍均有 reasoning。
 只验证显式 AITER、BF16 SiLU、top8、DP/PCP/SP=1 的原配方。复用 Core 的
 placement 和已有 `das_hcu_aiter_ep4` 注册入口，不维护第二份按 rank 缓存的掩码。
-Core 掩码含末尾哨兵，gfx936 在 raw layout 查询及执行边界均只计真实专家，
-gfx938 EP4 保持原契约。先跑 `tests/adapter/test_vllm_moe_aiter.py`，再验证
+Core 传入包含末尾哨兵的掩码长度。raw layout 查询及执行统一调用
+`_vendor_mask_size`：gfx936 只计真实专家，gfx938 EP4 保留哨兵。不要在
+模型准入层提前扣除哨兵。先跑 `tests/adapter/test_vllm_moe_aiter*.py`，再验证
 真实 top-k、无本地命中、变输入 Graph、服务及固定题集。历史隔离测试不是
 新分支验收；重复 ID 合成输入曾超阈值，不据此声称支持重复路由或 IPC 加载。
 

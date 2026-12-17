@@ -30,6 +30,11 @@ def _is_hcu_architecture(architecture):
     return architecture in SUPPORTED_HCU_ARCHES
 
 
+def _vendor_mask_size(architecture, core_mask_size):
+    """Core appends a sentinel that gfx936 excludes from the AITER mask."""
+    return core_mask_size - 1 if architecture == "gfx936" else core_mask_size
+
+
 @lru_cache(maxsize=1024)
 def _raw_layout_support(
     pid, architecture, dtype, experts, hidden, intermediate, topk, activation, global_experts=None
@@ -47,8 +52,11 @@ def _raw_layout_support(
         getattr(router, "feasible_layouts", None)
     ):
         return False, "HCU AITER raw-layout capability API unavailable"
+    vendor_experts = (
+        experts if global_experts is None else _vendor_mask_size(architecture, global_experts)
+    )
     problem = router.FusedMoeProblem(
-        arch=architecture, M=1, topk=topk, E=global_experts or experts,
+        arch=architecture, M=1, topk=topk, E=vendor_experts,
         model_dim=hidden, inter_dim=intermediate, dtype=dtype,
         q_dtype_a="none", q_dtype_w="none", quant_kind="none",
         quant_type="no", g1u1=True, activation=activation,
@@ -256,11 +264,8 @@ class HcuUnquantizedAiterCompatibility:
             "bf16" if m.in_dtype == torch.bfloat16 else "fp16",
             m.num_local_experts, m.hidden_dim, n, m.experts_per_token,
             "silu" if m.activation == MoEActivation.SILU else "gelu",
-            self._vendor_expert_count(m.num_logical_experts) if ep_supported else None,
+            m.num_logical_experts + 1 if ep_supported else None,
         )
-
-    def _vendor_expert_count(self, logical_experts):
-        return logical_experts if self.architecture == "gfx936" else logical_experts + 1
 
     @staticmethod
     def _validate_raw_weights(w1, w2):
@@ -374,7 +379,7 @@ class HcuUnquantizedAiterCompatibility:
         if _OP is None:
             raise RuntimeError("HCU AITER operator must be prepared before apply")
         if expert_map is not None:
-            expert_map = expert_map[:self._vendor_expert_count(moe_config.num_logical_experts)]
+            expert_map = expert_map[:_vendor_mask_size(self.architecture, expert_map.shape[0])]
         result = _OP(
             hidden_states,
             w1,

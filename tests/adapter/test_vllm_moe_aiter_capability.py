@@ -125,9 +125,14 @@ def test_cache_is_process_and_configuration_specific(monkeypatch, change):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("experts,hidden,intermediate", [(128, 4096, 1536), (256, 3072, 1024)])
-def test_ep4_vendor_problem_tracks_local_shards_and_mask_sentinel(
-    monkeypatch, experts, hidden, intermediate
+@pytest.mark.parametrize("architecture,ep_size,experts,hidden,intermediate,vendor_experts", [
+    ("gfx938", 4, 128, 4096, 1536, 129),
+    ("gfx938", 4, 256, 3072, 1024, 257),
+    ("gfx936", 2, 128, 2048, 768, 128),
+    ("gfx936", 8, 256, 3072, 1536, 256),
+])
+def test_ep_vendor_problem_tracks_local_shards_and_mask_sentinel(
+    monkeypatch, architecture, ep_size, experts, hidden, intermediate, vendor_experts
 ):
     observed = []
 
@@ -136,8 +141,10 @@ def test_ep4_vendor_problem_tracks_local_shards_and_mask_sentinel(
         return frozenset({"raw"})
 
     install_router(monkeypatch, query)
-    problem = arguments(experts=experts // 4, hidden=hidden, intermediate=intermediate)
+    local_experts = experts // ep_size
+    problem = arguments(architecture=architecture, experts=local_experts,
+                        hidden=hidden, intermediate=intermediate)
     assert bridge._raw_layout_support(**problem) == (True, None)
     assert bridge._raw_layout_support(**problem, global_experts=experts + 1) == (True, None)
     # AITER takes E from expert_mask.numel(), local_E from w1.shape[0].
-    assert observed == [(experts // 4, experts // 4, False), (experts + 1, experts // 4, True)]
+    assert observed == [(local_experts, local_experts, False), (vendor_experts, local_experts, True)]

@@ -244,7 +244,7 @@ def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, widt
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
     assert provider.supports_config(moe) == (True, None)
-    assert calls[0][-1] == experts
+    assert calls[0][-1] == experts + 1
     assert not HcuUnquantizedAiterCompatibility("gfx938").supports_config(moe)[0]
     for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
                    dict(activation=MoEActivation.GELU), dict(experts_per_token=7),
