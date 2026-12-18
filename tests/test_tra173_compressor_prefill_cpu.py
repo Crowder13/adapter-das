@@ -317,24 +317,27 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                 for n in (512, 1024):
                     x = Tensor((m, 5120))
                     w = Tensor((n, 5120))
-                    self.assertTrue(
-                        mod.supported(x, w),
-                        f"expected supported for M={m}, N={n}",
-                    )
+                    self.assertEqual(mod.supported(x, w), m <= 256)
+                    self.assertEqual(mod.prefill_supported(x, w), m > 256)
+                    with self.assertRaises(ValueError):
+                        if m > 256:
+                            mod.bf16_to_fp32_mm(x, w)
+                        else:
+                            mod.prefill_bf16_to_fp32_mm(x, w)
 
             # Out-of-range M, bad K, bad N, non-bf16, non-cuda, non-contig, wrong ndim
             w512 = Tensor((512, 5120))
-            self.assertFalse(mod.supported(Tensor((0, 5120)), w512))
-            self.assertFalse(mod.supported(Tensor((32769, 5120)), w512))
-            self.assertFalse(mod.supported(Tensor((4096, 4096)), w512))
-            self.assertFalse(mod.supported(Tensor((4096, 5120)), Tensor((256, 5120))))
-            self.assertFalse(mod.supported(Tensor((4096, 5120)), Tensor((768, 5120))))
-            self.assertFalse(mod.supported(Tensor((4096, 5120), dtype="float16"), w512))
-            self.assertFalse(mod.supported(Tensor((4096, 5120), is_cuda=False), w512))
-            self.assertFalse(mod.supported(Tensor((4096, 5120), device="cuda:1"), w512))
-            self.assertFalse(mod.supported(Tensor((4096, 5120), contiguous=False), w512))
-            self.assertFalse(mod.supported(Tensor((1, 4096, 5120)), w512))
-            self.assertFalse(mod.supported("not-a-tensor", w512))
+            self.assertFalse(mod.prefill_supported(Tensor((0, 5120)), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((32769, 5120)), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 4096)), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120)), Tensor((256, 5120))))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120)), Tensor((768, 5120))))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120), dtype="float16"), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120), is_cuda=False), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120), device="cuda:1"), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((4096, 5120), contiguous=False), w512))
+            self.assertFalse(mod.prefill_supported(Tensor((1, 4096, 5120)), w512))
+            self.assertFalse(mod.prefill_supported("not-a-tensor", w512))
         finally:
             cleanup()
             if old_env is None:
@@ -357,7 +360,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                 mod, _, _, Tensor, cleanup = _load_under_stub(**kwargs)
                 try:
                     self.assertFalse(
-                        mod.supported(Tensor((4096, 5120)), Tensor((512, 5120))),
+                        mod.prefill_supported(Tensor((4096, 5120)), Tensor((512, 5120))),
                         f"expected reject for {kwargs}",
                     )
                 finally:
@@ -367,7 +370,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
             mod, _, _, Tensor, cleanup = _load_under_stub(vllm_batch_invariant=False)
             try:
                 self.assertFalse(
-                    mod.supported(Tensor((4096, 5120)), Tensor((512, 5120)))
+                    mod.prefill_supported(Tensor((4096, 5120)), Tensor((512, 5120)))
                 )
             finally:
                 cleanup()
@@ -391,15 +394,15 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                            Tensor((257, 1024), dtype="float32", device=device)):
                 op.return_value = result
                 with self.subTest(result=result), self.assertRaisesRegex(RuntimeError, "hipBLASLt.*FP32"):
-                    mod.bf16_to_fp32_mm(x, w)
+                    mod.prefill_bf16_to_fp32_mm(x, w)
             self.assertFalse(launches)
             for declined in (None, NotImplemented):
                 op.return_value = declined
-                self.assertEqual(mod.bf16_to_fp32_mm(x, w).dtype, "float32")
+                self.assertEqual(mod.prefill_bf16_to_fp32_mm(x, w).dtype, "float32")
             self.assertEqual(len(launches), 2)
             op.side_effect = MemoryError("OOM")
             with self.assertRaises(MemoryError):
-                mod.bf16_to_fp32_mm(x, w)
+                mod.prefill_bf16_to_fp32_mm(x, w)
 
     @patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '1', 'VLLM_BATCH_INVARIANT': '0'})
     def test_prebuilt_hipblaslt_dispatch(self):
@@ -410,7 +413,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
         x = Tensor((4096, 5120), device=device)
         w = Tensor((1024, 5120), device=device)
         with patch.dict(sys.modules, {'hcu_tra173_bf16_fp32_lt': SimpleNamespace(linear_bf16_fp32=op)}):
-            self.assertIs(mod.bf16_to_fp32_mm(x, w), op.return_value)
+            self.assertIs(mod.prefill_bf16_to_fp32_mm(x, w), op.return_value)
             with patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '0'}):
                 self.assertIsNone(mod._prefill_hipblaslt(x, w))
             op.assert_called_once_with(x, w)
@@ -423,7 +426,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                 self.assertIsNone(mod._prefill_hipblaslt(x, w))
             op.side_effect = RuntimeError('HIP launch')
             with self.assertRaisesRegex(RuntimeError, 'HIP launch'):
-                mod.bf16_to_fp32_mm(x, w)
+                mod.prefill_bf16_to_fp32_mm(x, w)
             self.assertEqual(launches, [])
 
     @patch.dict(os.environ, {"VLLM_BATCH_INVARIANT": "0"})
@@ -454,12 +457,35 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
             with self.subTest(mode=mode), patch.dict(os.environ, {
                 "VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT": enabled,
             }), patch.object(mod, "_hipblaslt_module", return_value=provider) as load:
-                mod.bf16_to_fp32_mm(Tensor((rows, 5120), device=dev), weight)
+                project = mod.bf16_to_fp32_mm if rows <= 256 else mod.prefill_bf16_to_fp32_mm
+                project(Tensor((rows, 5120), device=dev), weight)
                 count = 2 if rows <= 256 else 1
                 self.assertEqual(devices, [("alloc", 1)] * count + [("launch", 1)] * count)
                 self.assertEqual(current, 0)
                 if mode in ("disabled", "split_k"):
                     load.assert_not_called()
+
+    def test_identical_prefix_can_round_differently_across_prefill_boundary(self):
+        import struct
+
+        def fp32(value):
+            return struct.unpack('f', struct.pack('f', value))[0]
+
+        def reduce32(values):
+            total = 0.0
+            for v in values:
+                total = fp32(total + v)
+            return total
+
+        # Exact BF16 inputs at columns 0, 640, 704. Model FP32 rounding
+        # after each 64-wide block, independent of hardware availability.
+        blocks = [0.0] * (5120 // 64)
+        blocks[0] = 1.0
+        blocks[10] = blocks[11] = (2 ** -12) ** 2
+        sequential = reduce32(blocks)
+        split = reduce32(reduce32(blocks[i:i + 10]) for i in range(0, 80, 10))
+        self.assertEqual(sequential, 1.0)
+        self.assertEqual(split, 1.0 + 2 ** -23)
 
     def test_decode_splitk_and_prefill_dispatch_contracts(self):
         old_env = os.environ.get("VLLM_BATCH_INVARIANT")
@@ -469,7 +495,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
         )
         try:
             with self.assertRaises(ValueError):
-                mod.bf16_to_fp32_mm(Tensor((32769, 5120)), Tensor((512, 5120)))
+                mod.prefill_bf16_to_fp32_mm(Tensor((32769, 5120)), Tensor((512, 5120)))
 
             # Decode path (0 < M <= 256): Split-K + reduce unchanged
             for m, n, expected_sk in (
@@ -512,7 +538,7 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                     allocs.clear()
                     x = Tensor((m, 5120))
                     w = Tensor((n, 5120))
-                    out = mod.bf16_to_fp32_mm(x, w)
+                    out = mod.prefill_bf16_to_fp32_mm(x, w)
                     self.assertEqual(out.shape, (m, n))
                     self.assertEqual(out.dtype, "float32")
                     self.assertEqual(allocs, [((m, n), "float32", "cuda:0")])

@@ -7,8 +7,9 @@ Replaces rocBLAS BSS MT128x128x32 (GSU1, ~81-95 us on gfx938) on
 two-stage Split-K Triton GEMM (~13.8-16.3 us at M=30, 5.0-5.9x).
 The fixed reduction order is independent of the batch size within this
 contract. Floating-point results can still differ from native torch.mm.
-For prefill (256 < M <= 32768) prefer an optional prebuilt hipBLASLt binding
-with a single-stage Triton fallback.
+The separate prefill API (256 < M <= 32768) prefers an optional prebuilt
+hipBLASLt binding with a single-stage Triton fallback. Neither promises the
+fixed reduction order of bf16_to_fp32_mm.
 """
 from functools import lru_cache
 import os
@@ -112,7 +113,16 @@ def _batch_invariant_enabled():
 
 
 def supported(x, weight):
-    """Admit gfx938 compressor shapes (0 < M <= 32768, K=5120, N in {512, 1024})."""
+    """Legacy fixed eight-way Split-K admission, including FP4 and CSA2."""
+    return _supported(x, weight, 0, 256)
+
+
+def prefill_supported(x, weight):
+    """Explicit opt-in for a different accumulation order on long prefills."""
+    return _supported(x, weight, 256, 32768)
+
+
+def _supported(x, weight, lower, upper):
     if (_batch_invariant_enabled()
             or not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor)
             or torch.is_grad_enabled() or torch.is_autocast_enabled('cuda')
@@ -121,7 +131,7 @@ def supported(x, weight):
             or not x.is_cuda or weight.device != x.device
             or x.is_neg() or weight.is_neg()
             or not x.is_contiguous() or not weight.is_contiguous()
-            or not 0 < x.shape[0] <= 32768
+            or not lower < x.shape[0] <= upper
             or x.shape[1] != 5120 or weight.shape[1] != 5120
             or weight.shape[0] not in (512, 1024)):
         return False
@@ -171,20 +181,28 @@ def bf16_to_fp32_mm(x, weight):
     n = weight.shape[0]
     # Triton launches on the current device, independently of the allocation device.
     with torch.cuda.device(x.device):
-        if m <= 256:
-            bm, bn, bk = 32, 64, 64
-            part = torch.empty((SPLIT_K, m, n), dtype=torch.float32, device=x.device)
-            out = torch.empty((m, n), dtype=torch.float32, device=x.device)
-            _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, SPLIT_K)](
-                x, weight, part, m, n, k,
-                x.stride(0), 1, weight.stride(0),
-                BM=bm, BN=bn, BK=bk, SPLIT_K=SPLIT_K,
-                num_warps=4, matrix_instr_nonkdim=16,
-            )
-            _splitk_reduce_fp32_kernel[(m, n // 128)](
-                part, out, m, n, SPLIT_K=SPLIT_K, BN=128, num_warps=2,
-            )
-            return out
+        bm, bn, bk = 32, 64, 64
+        part = torch.empty((SPLIT_K, m, n), dtype=torch.float32, device=x.device)
+        out = torch.empty((m, n), dtype=torch.float32, device=x.device)
+        _bf16_fp32_splitk_kernel[(triton.cdiv(m, bm), n // bn, SPLIT_K)](
+            x, weight, part, m, n, k,
+            x.stride(0), 1, weight.stride(0),
+            BM=bm, BN=bn, BK=bk, SPLIT_K=SPLIT_K,
+            num_warps=4, matrix_instr_nonkdim=16,
+        )
+        _splitk_reduce_fp32_kernel[(m, n // 128)](
+            part, out, m, n, SPLIT_K=SPLIT_K, BN=128, num_warps=2,
+        )
+        return out
+
+
+def prefill_bf16_to_fp32_mm(x, weight):
+    """Project a large prefill with hipBLASLt or single-stage Triton."""
+    if not prefill_supported(x, weight):
+        raise ValueError('Unsupported prefill compressor BF16->FP32 GEMM contract')
+    m, k = x.shape
+    n = weight.shape[0]
+    with torch.cuda.device(x.device):
         result = _prefill_hipblaslt(x, weight)
         if result is not None:
             return result
