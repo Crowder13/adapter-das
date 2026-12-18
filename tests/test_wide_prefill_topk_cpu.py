@@ -211,6 +211,34 @@ class WidePrefillTopkContractTests(unittest.TestCase):
                                         'starts', 'ends', k, 524288)
                 out.copy_.assert_called_once_with(finished)
 
+    def test_only_prefill_allocates_wide_scores(self):
+        tree = ast.parse(FP8_INDEXER.read_text(encoding='utf-8'))
+        funcs = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                 and node.name in ('_select', 'local_topk')]
+        torch = MagicMock()
+        ns = {'torch': torch}
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), '<dispatch>', 'exec'), ns)
+        wide = Mock(return_value=True)
+        modules = {
+            'hcu_adapter.kernels.indexer_topk_lightop': SimpleNamespace(select_topk=Mock(return_value=None)),
+            'hcu_adapter.kernels.indexer_topk_post_triton': SimpleNamespace(finish_topk=Mock()),
+            'hcu_adapter.kernels.indexer_prefill_wide_topk_triton': SimpleNamespace(select_wide_prefill_topk=wide),
+        }
+        with patch.dict(sys.modules, modules):
+            for shape in ((2, 65536), (64, 524288)):
+                logits = Mock(shape=shape, is_cuda=True)
+                out = Mock(shape=(shape[0], 512))
+                args = (logits, 'starts', 'ends', out, None, 8, False)
+                ns['_select'](*args)  # Decode has no prefill opt-in.
+                logits.topk.assert_called_once_with(512, dim=-1)
+                wide.assert_not_called()
+                torch.empty.assert_not_called()
+                ns['_select'](*args, prefill=True)
+                wide.assert_called_once_with(logits, 'starts', 'ends', torch.empty.return_value, bounded=False)
+                logits.topk.assert_called_once()
+                wide.reset_mock()
+                torch.empty.reset_mock()
+
     def test_lightop_scratch_encoding(self):
         tree = ast.parse(LIGHTOP_TOPK.read_text(encoding='utf-8'))
         funcs = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}

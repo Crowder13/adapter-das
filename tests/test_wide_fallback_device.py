@@ -50,7 +50,7 @@ def test_wide_local_topk_fallback_uses_input_device():
     for name in ('indexer_topk_lightop', 'indexer_prefill_wide_topk_triton', 'indexer_topk_post_triton'):
         modules['hcu_adapter.kernels.' + name] = NS(**ns)
     with patch.dict(sys.modules, modules):
-        ns['local_topk'](scores, starts, ends, 512)
+        ns['local_topk'](scores, starts, ends, 512, prefill=True)
     scores.topk.assert_called_once_with(512, dim=-1)
     assert current == [0]
     assert launches == [1]
