@@ -3,7 +3,9 @@
 
 """CPU regressions for the SGLang 1.0 fused MoE config import chain."""
 
+import importlib
 import sys
+from contextlib import contextmanager
 from types import ModuleType
 from unittest.mock import Mock, patch
 
@@ -18,32 +20,71 @@ _DEFAULT = {
     "BLOCK_SIZE_K": 128,
     "num_stages": 4,
 }
+_NAME = "sglang.srt.layers.moe.moe_runner.triton_utils"
+_BINDING = "from .fused_moe_triton_config import try_get_optimal_moe_config\n"
+
+
+@contextmanager
+def chain(root, original):
+    # Installing imports triton_utils, which loads fused_moe before re-exporting
+    # the same function. Both imports capture the original function by value.
+    package = root.joinpath(*_NAME.split("."))
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("from . import fused_moe\n" + _BINDING)
+    (package / "fused_moe.py").write_text(_BINDING)
+    config = ModuleType(_NAME + ".fused_moe_triton_config")
+    legacy = ModuleType("sglang.srt.layers.moe.fused_moe_triton")
+    config.try_get_optimal_moe_config = legacy.try_get_optimal_moe_config = original
+    # A package already in sys.modules is asked by its own __path__; sys.path is
+    # not consulted. Where sglang is installed the tree under root lost to it, so
+    # every package above triton_utils is stood in for, each searching under root.
+    parts = _NAME.split(".")
+    stand_ins = {}
+    for depth in range(1, len(parts)):
+        name = ".".join(parts[:depth])
+        stand_ins[name] = ModuleType(name)
+        stand_ins[name].__path__ = [str(root.joinpath(*parts[:depth]))]
+    with patch.dict(
+        sys.modules, {**stand_ins, config.__name__: config, legacy.__name__: legacy}
+    ):
+        yield config, legacy
 
 
 @pytest.fixture
-def lookup(tmp_path, monkeypatch):
-    # Installing imports triton_utils, which loads fused_moe before re-exporting
-    # the same function. Both imports capture the original function by value.
-    name = "sglang.srt.layers.moe.moe_runner.triton_utils"
-    package = tmp_path.joinpath(*name.split("."))
-    package.mkdir(parents=True)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    binding = "from .fused_moe_triton_config import try_get_optimal_moe_config\n"
-    (package / "__init__.py").write_text("from . import fused_moe\n" + binding)
-    (package / "fused_moe.py").write_text(binding)
-    config = ModuleType(name + ".fused_moe_triton_config")
-    legacy = ModuleType("sglang.srt.layers.moe.fused_moe_triton")
+def lookup(tmp_path):
     original = Mock(_hcu_smem_guard=False)
-    config.try_get_optimal_moe_config = legacy.try_get_optimal_moe_config = original
-    with patch.dict(sys.modules, {m.__name__: m for m in (config, legacy)}):
+    with chain(tmp_path, original) as (config, legacy):
         moe_config_guard.install()
-        utils = sys.modules[name]
+        utils = sys.modules[_NAME]
         guarded = utils.fused_moe.try_get_optimal_moe_config
         assert guarded is utils.try_get_optimal_moe_config
         assert guarded is legacy.try_get_optimal_moe_config
         moe_config_guard.install()
         assert guarded is config.try_get_optimal_moe_config
         yield guarded, original
+
+
+def test_an_sglang_in_sys_modules_is_not_taken_for_the_tree(tmp_path, monkeypatch):
+    # The regression of 2026-12-18 (release image 1.0.0): the tree was put first on
+    # sys.path alone, and the installed sglang, already imported, was asked for
+    # triton_utils instead -- its fused_moe wants names the stand-in does not carry.
+    site = tmp_path / "site"
+    installed = site.joinpath(*_NAME.split("."))
+    installed.mkdir(parents=True)
+    (site / "sglang" / "__init__.py").write_text("")
+    (installed / "__init__.py").write_text(
+        "raise ImportError('the sglang ahead of the tree was imported')\n"
+    )
+    monkeypatch.syspath_prepend(str(site))
+    original = Mock(_hcu_smem_guard=False)
+    with patch.dict(sys.modules):
+        importlib.import_module("sglang")
+        with chain(tmp_path / "tree", original) as (config, legacy):
+            moe_config_guard.install()
+            guarded = sys.modules[_NAME].try_get_optimal_moe_config
+            assert guarded is config.try_get_optimal_moe_config
+            assert guarded is legacy.try_get_optimal_moe_config
+            assert guarded is not original
 
 
 def _tile_bytes(config, element_bytes=1):
