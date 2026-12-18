@@ -28,6 +28,23 @@ vLLM候选 API、availability/selection、required+kill 与 registration/pass �
 [vLLM AR兼容](frameworks/vllm032-allreduce.md)。所有新列出的外部输入均在 hcu_env 注册；
 同名 provider 环境输入不增设等价开关。
 
+## vLLM 0.33：K100_AI 可选算子回退
+
+在启动 driver 和所有 worker 前执行 `export VLLM_HCU_USE_CUSTOM_OPS=0`，
+再运行原来的 `vllm serve` 命令。恢复原默认值用 `unset VLLM_HCU_USE_CUSTOM_OPS`。
+修改后必须重启全部进程；该变量与 DAS Plugin 共享，按进程环境读取，不写回配置。
+
+关闭时保留 Core 的 FP8/INT8 输入量化、Triton scaled-MM、mHC（含 mega、
+delayed fusion）、可选的 C4 OOT indexer、PCP RoPE 及 V4.1 FlashMLA prefill/decode 原路径。
+此时即使设置 `HCU_VLLM_SPARSE_INDEXER_IMPL=native`，C4 OOT 也按 `stock` 处理，
+不占用 V4.1 MXFP4 的注册键。配套 Plugin 仍会检查 FP4 读写实现和实际注册方。
+DeepSeek V4 的 TP8/DP8 专用 C4 兼容路径单独判定，排查时可用
+`HCU_DISABLE_OPS=vllm_sparse_indexer` 一并禁用。
+支持的自动 dense MLA 和受管 dense FLASHMLA 回到 Triton MLA。
+此时 W8A8 的前缀投影仍保留浮点输入，由投影层按自身的缩放因子量化。不要用此开关
+替换 E5M2 缓存、稀疏 MLA 后端、第三方注册、显式 MoE 后端或必要的 FP8 兼容层。
+退出优化不保证 Core 对所有架构或模型都有可运行实现；仍需在目标卡验收。
+
 ## MiniMax Plugin 部署边界
 
 MiniMax PCP8/EP8 新能力不增加私有环境开关。固定计数路由、guarded shared
@@ -53,6 +70,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 
 | 变量 | 默认 | 自动规则 | 说明 |
 |---|---|---|---|
+| `VLLM_HCU_USE_CUSTOM_OPS` | 1 | 仅 vLLM | 继承 0.28 启动总控；`0/false/no/off` 优先于受管子开关，`1/true/yes/on` 保留各自准入及 `HCU_DISABLE_OPS`。忽略大小写和两端空白，空串或非法值拒绝启动。 |
 | `HCU_VLLM_FLASHMLA_DECODE` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | `ops.vllm_flashmla_decode: native` 启动期只换绑 V4.1 模型模块的 decode 全局名；gfx936/gfx938、D512、584-byte OCP packed FP8，原地 cache 直传，无 BF16 KV gather。CSR 仅重打包 indices，Q heads 补到 H64/H128；每次调用使用独立 native plan，不改 core metadata。普通输出返回 0，MXFP8 复用官方 inverse-RoPE/quant 回调并返回行数。`HCU_DISABLE_OPS=vllm_flashmla_decode` 优先，已安装后变策略须新进程。adaptive_splits/未覆盖契约回 stock；数值/Graph/服务/性能均待真实设备验收。 |
 | `HCU_VLLM_FLASHMLA_PREFILL` | **native** | —（candidate，默认探测 wheel/ABI；显式 `stock` 回退） | vLLM 0.33 V4.1：`native` 在启动期只换绑模型模块的 sparse prefill 全局名，gfx936/gfx938、D512/BF16、dense int32 indices；其余入参走 stock。正式配置 `ops.vllm_flashmla_prefill: native`；`HCU_DISABLE_OPS=vllm_flashmla_prefill` 优先，在新进程保留 stock。已安装后修改策略/目标拒绝，须新进程。契约/设备/Graph/模型/性能分开验收，不复用 DeepInfer 的 `HCU_NATIVE_FLASHMLA` 或 FP32 API。 |
 | `HCU_MLA_PREFILL_ZERO_COPY` | **1** | — | vLLM V4.1 的 PCP 稀疏预填充路径默认尝试复用 FlashMLA 的输出存储。仅对 gfx938 上已验证的 FlashMLA（DTK 2610，提交 `07ceff1`）启用，要求 PCP 层独占完整的连续 BF16 输出，且返回结果布局匹配、存储独立。设为 `0` 或条件不满足时使用 `copy_`。 |
@@ -84,6 +102,7 @@ MiniMax prefill 优化使用正式配置 `ops.vllm_minimax_prefill`：准入模�
 | `HCU_ADAPTER_LOG` | `0` | —（排查时显式设置） | `0` 每个服务只显示一行 `HCU adapter active` 常规日志，spawn 子进程不重复。 `1` 显示各进程的启动配置、桥接状态和算子绑定。 `2` 另显示运行诊断，包括请求期间的算子命中。原 `info` 和 `debug` 分别等价于 `1` 和 `2`。各档保留失败告警；宿主配置日志前，adapter 行自带时间戳直写 stderr。规约见 [governance.md](governance.md) §4 |
 | `HCU_REQUIRE_NATIVE` | `1` | —（serve 硬门） | 进程内无 native sgl_kernel 算子注册时 ModelRunner 启动直接报错：装 native wheel（`packaging/build.sh`）或 `AMDGPU_TARGETS=gfx936 python setup_hip.py build_ext --inplace`；拒绝 ninja JIT 兜底冷启。`=0` 降级为告警（仅开发） |
 | `HCU_STRICT_BRIDGES` | `1` | —（零降级执法） | 桥安装失败=**拒绝起服**（RuntimeError 带修复指引，§3b-8）；`=0` 降级为审计记录（排障专用，启动打 DEGRADED 汇总行） |
+| `HCU_SGLANG_CPU_WORKER_ISOLATION` | 0 | —（只认显式 export） | SGLang 纯 CPU 服务进程离卡（`bridges/sglang_cpu_worker.py`）：`1` 时父进程在 spawn detokenizer worker / detokenizer router / scheduler 已预拉起的 DP controller / 文本模型的 HTTP tokenizer worker 之前发一次性环境提示，子进程 sitecustomize 在导入 torch 前把 `HIP_VISIBLE_DEVICES` 与 `CUDA_VISIBLE_DEVICES` 都置 `-1` 且不装任何桥，worker 跑 SGLang 原生 CPU 侧代码。多模态模型的 HTTP worker（要跑图像预处理）、自拉 scheduler 的 DP controller、自定义入口不隔离。`0`（默认）不打任何补丁：DTK 2610 发版镜像实测这些进程只打开 /dev/kfd、不挂卡（不占显存、不占计算队列），与 CUDA 参照平台一致；`1` 给一碰导入链就留上下文的 HIP 运行时用。隔离的 worker 里 SGLang 照常 `load_plugins()`，插件自己的设备注册须能在无卡进程里跳过（hcu_sglang 已补守卫）。 |
 | `HCU_JIT_PROGRESS_LOG` | `/tmp/hcu_jit_progress.log` | l1_gpu_gate.sh 每轮自动设 `/tmp/hcu_jit_progress.<pid>.log`（并发 gate 不互串） | JIT 逐颗编译进度期刊（`=""` 关闭）。每次实际编译记录 `compiling` 和对应的 `built` 或 `FAILED`。终端的编译进度在 `HCU_ADAPTER_LOG=2` 时显示，失败在各档显示。gate 心跳仍定时读取期刊。 |
 | `HCU_NCCL_TOPO_GUARD` | **1（默认）** | 失配才动（box16 2026-10-25） | NCCL_TOPO_FILE 卡数/本机 PCI 地址失配守卫（`nccl_topo_guard.py`）：镜像预设全卡拓扑 XML 而可见卡为子集（`HIP_VISIBLE_DEVICES=0-3` 等）时，NCCL 首个集合通信即致命 XGMI 错（could not find GPU 5000，box16 4-proc 实锤）。守卫数 XML `<gpu>` 节点 vs torch 可见卡数：**失配→清空该 env**（NCCL 回退 sysfs 自侦，任意子集皆正确）+一行日志；卡数相等时再检查本机 PCI 地址，外来地址→清空；匹配或判不了→保留。=0 关闭 |
 | `HCU_JIT_WATCHDOG` | **1（默认）** | 冷缓存才动（box16 2026-10-25） | 冷 JIT watchdog 地板（`watchdog_cold.py`）：冷容器首捕获 8 rank 全量 JIT 编译风暴超 sglang 默认 watchdog 300s→SIGQUIT 杀树（box16 冷启 16 并发首请求实锤）。TRITON_CACHE_DIR/TORCH_EXTENSIONS_DIR 文件数均 <200 判冷；冷且用户未显式给 `--watchdog-timeout`（值=300 默认）时抬地板到 **1500s**（box16 实证装得下编译风暴）；**显式值恒赢**；种子 warm 盒不受影响。=0 关闭 |

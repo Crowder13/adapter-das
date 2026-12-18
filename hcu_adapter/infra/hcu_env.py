@@ -149,6 +149,11 @@ def _auto_hcu_fork_impl():
 
 
 REGISTRY = {
+    "VLLM_HCU_USE_CUSTOM_OPS": {
+        "env": "VLLM_HCU_USE_CUSTOM_OPS", "default": "1",
+        "hosts": ("vllm",),
+        "about": "vLLM 可选算子总控。=0 保留官方路径，不改变必要兼容层和显式后端。",
+    },
     "HCU_TRITON_FAST_LAUNCH": {
         "env": "HCU_TRITON_FAST_LAUNCH", "default": "0",
         "about": "MLA Triton selector 的可选 CompiledKernel launch replay。"
@@ -321,6 +326,16 @@ REGISTRY = {
                  "（两融合无 HIP 臂）、fp16 GDN 底模设 "
                  "SGLANG_MAMBA_CONV_DTYPE=float16（上游 conv 池硬编码 bf16，"
                  "fp16 首 forward 必崩）；显式 export 永远赢；off=退回手敲",
+    },
+    # SGLang CPU-only service workers off the cards (bridges/sglang_cpu_worker.py)
+    "HCU_SGLANG_CPU_WORKER_ISOLATION": {
+        "env": "HCU_SGLANG_CPU_WORKER_ISOLATION", "default": "0",
+        "about": "SGLang 纯 CPU 服务进程离卡（detokenizer worker / router、"
+                 "scheduler 已预拉起的 DP controller、文本模型的 HTTP tokenizer "
+                 "worker）：1=spawn 时父进程发一次性提示，子进程 sitecustomize "
+                 "在导入 torch 前隐藏卡且不装桥（给一碰导入链就留上下文的 "
+                 "HIP 运行时用）；0=默认不改（DTK 2610 发版镜像实测这些进程"
+                 "只打开 /dev/kfd、不挂卡）；只认显式 export",
     },
     # bring-up env guards (box16 campaign 2026-10-25; each acts only on a
     # detectable failure precondition and logs one line when it acts)
@@ -865,6 +880,31 @@ def environment_value(name):
     """
     spec = REGISTRY[name]
     return os.environ.get(spec["env"], str(spec["default"]))
+
+
+def vllm_custom_ops_allowed() -> bool:
+    """Match the DAS plugin's process switch without enabling opt-in kernels."""
+    name = "VLLM_HCU_USE_CUSTOM_OPS"
+    raw = environment_value(name)
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean value, got {raw!r}")
+
+
+def vllm_sparse_indexer_mode() -> str:
+    """Effective C4 OOT selection shared by registration and FP4 admission."""
+    from .kill_switch import op_disabled
+
+    if not vllm_custom_ops_allowed() or op_disabled("vllm_sparse_indexer"):
+        return "stock"
+    name = "HCU_VLLM_SPARSE_INDEXER_IMPL"
+    value, _ = resolve(name, host="vllm")
+    if value not in ("stock", "native"):
+        raise ValueError(f"{name} must be stock or native")
+    return value
 
 
 def resolve(name, *, host=None, evaluate_auto=True):

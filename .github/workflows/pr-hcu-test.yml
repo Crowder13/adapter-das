@@ -42,8 +42,6 @@ concurrency:
 
 env:
   SGLANG_REPO_URL: ${{ vars.SGLANG_REPO_URL || 'https://github.com/sgl-project/sglang.git' }}
-  # 跟踪上游 release 分支而不是固定 commit
-  SGLANG_REF: release/v0.5.22
   PIP_TRUSTED_HOST: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
   PIP_INDEX_URL: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
 
@@ -59,6 +57,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       image: ${{ steps.read.outputs.image }}
+      sglang_ref: ${{ steps.sglang_ref.outputs.ref }}
     steps:
       - name: Checkout base branch
         uses: actions/checkout@v4
@@ -78,6 +77,19 @@ jobs:
           image="$(tr -d '[:space:]' < ci/ci_docker_image)"
           echo "用镜像: $image"
           echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest upstream sglang tag
+        id: sglang_ref
+        run: |
+          set -euo pipefail
+          tag="$(git ls-remote --tags --refs "$SGLANG_REPO_URL" \
+            | awk -F'refs/tags/' '{print $2}' \
+            | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)*$' \
+            | sort -V \
+            | tail -n 1 || true)"
+          [ -n "$tag" ] || { echo "::error::无法查询上游 sglang 最新 tag: $SGLANG_REPO_URL"; exit 1; }
+          echo "上游 sglang 最新 tag: $tag"
+          echo "ref=$tag" >> "$GITHUB_OUTPUT"
 
   build:
     name: build whl
@@ -254,6 +266,7 @@ jobs:
         # 容器 job 的默认 shell 是 sh，set -o pipefail 是 bash 扩展，不显式指定会在第一行就退出
         shell: bash
     env:
+      SGLANG_REF: ${{ needs.image.outputs.sglang_ref }}
       # 冷容器把脚本内各段超时窗口放大一倍
       HCU_L1_TIMEOUT_SCALE: "2"
       # 可选缓存种子，由 ci/cache_export.sh 生成并放到 /ci_public
