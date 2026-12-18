@@ -356,3 +356,17 @@ def test_grouped_wo_a_matches_integer_reference(rows):
         accum = (codes.unsqueeze(2) * w).sum(-1, dtype=torch.int32)
         expected = accum.float() * (peak / 127) * scales.view(groups, rank)[:, cols]
         torch.testing.assert_close(actual[:, :, cols], expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_wide_top512_nonzero_ties_exceed_native_candidates():
+    from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import select_wide_prefill_topk
+
+    width = 98304
+    scores = torch.zeros((2, width), device='cuda', dtype=torch.float32)
+    scores[0, :2048] = 1.0
+    scores[1, ::32] = 2.0
+    starts = torch.zeros(2, device='cuda', dtype=torch.int32)
+    ends = torch.full_like(starts, width)
+    out = torch.empty((2, 512), device='cuda', dtype=torch.int32)
+    assert select_wide_prefill_topk(scores, starts, ends, out)
+    assert torch.equal(out, scores.topk(512, dim=1).indices.int())

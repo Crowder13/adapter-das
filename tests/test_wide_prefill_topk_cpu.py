@@ -73,15 +73,27 @@ def _mbtopk_reference(row, start, end, k=512):
 def _model_select_wide_prefill(row, start, end, *, bounded=True, k=512):
     """LightOp ordered keys, unordered native IDs, then Adapter tie repair."""
     stop = max(0, min(end, len(row))) if bounded else len(row)
-    pool = sorted(range(stop), key=lambda i: -_fast_key_ref(_live_score_map(row[i])))
-    native = list(reversed(pool[:k]))
-    chosen = sorted(native)
-    if len(chosen) == k and min(_radix_key_ref(row[i]) for i in chosen) == 0x7fffffff:
-        winners = [i for i in chosen if _radix_key_ref(row[i]) > 0x80000000]
-        plus = [i for i in range(stop) if _f32_bits(row[i]) == 0]
-        minus = [i for i in chosen if _f32_bits(row[i]) == 0x80000000]
-        chosen = (winners + plus + minus)[:k]
-    chosen = [i for i in chosen if row[i] != -float('inf')]
+    # Adversarial provider: take the *last* columns at a tie, including
+    # when signed zeros collapse into a single native bucket.
+    pool = sorted(range(stop - 1, -1, -1), key=lambda i: -_fast_key_ref(_live_score_map(row[i])))
+    native = [i for i in pool[:2 * k] if row[i] != -float('inf')]
+    native.sort(key=lambda i: (-_radix_key_ref(row[i]), i))
+    chosen = native[:k]
+    if len(chosen) == k:
+        cutoff = _radix_key_ref(row[chosen[-1]])
+        if cutoff in (0x80000000, 0x7fffffff):
+            cutoff = 0x80000000 if sum(_radix_key_ref(row[i]) >= 0x80000000 for i in range(stop)) >= k else 0x7fffffff
+            winners = [i for i in range(stop) if _radix_key_ref(row[i]) > cutoff]
+            ties = [i for i in range(stop) if _radix_key_ref(row[i]) == cutoff]
+            chosen = (winners + ties)[:k]
+        elif len(native) == 2 * k and cutoff == _radix_key_ref(row[native[-1]]):
+            winners = [i for i in chosen if _radix_key_ref(row[i]) > cutoff]
+            ties = [i for i in range(stop) if _radix_key_ref(row[i]) == cutoff]
+            chosen = sorted(winners) + ties[:k - len(winners)]
+        else:
+            chosen.sort()
+    else:
+        chosen.sort()
     if end - start <= k:
         chosen.sort()
     else:
@@ -119,7 +131,7 @@ class WidePrefillTopkContractTests(unittest.TestCase):
                     ends.clamp.assert_called_once_with(0, width)
                 else:
                     torch.full.assert_called_with((rows,), width, dtype='int32', device='gpu')
-                native.assert_called_once_with(logits, starts, ends, 512, valid_lengths=limit)
+                native.assert_called_once_with(logits, starts, ends, 1024, valid_lengths=limit)
                 order.__getitem__.assert_called_with((rows,))
                 out.copy_.assert_called_once_with(finish.return_value)
         out.reset_mock()
@@ -216,6 +228,13 @@ class WidePrefillTopkContractTests(unittest.TestCase):
                                    0x80000000, 0, 0x7f7ffffe, 0x7f7fffff, 0x7f800000, 0x7f800000])
         self.assertFalse(any(math.isnan(_bits_f32(b)) for b in encoded))
         self.assertEqual(struct.unpack('<i', struct.pack('<I', bits[-1]))[0], -4194303)
+
+    def test_nonzero_cutoff_with_high_column_native_ties(self):
+        for stride in (1, 32):
+            row = [0.] * 98304
+            row[::stride] = [1.] * (len(row) // stride)
+            self.assertEqual(_model_select_wide_prefill(row, 0, len(row)),
+                             list(range(0, 512 * stride, stride)))
 
     def test_native_nan_cutoffs_preserve_indices(self):
         for count in (1, 511, 512, 513, 1025):
