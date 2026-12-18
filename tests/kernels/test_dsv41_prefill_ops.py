@@ -8,7 +8,7 @@ import torch
 
 
 def test_cpu_metadata_and_query_decline():
-    from hcu_adapter.kernels import dsv41_prefill_ops as ops
+    from hcu_adapter.kernels import dsv41_prefill_ops_triton as ops
 
     x = torch.zeros(1, dtype=torch.int32)
     chunk = SimpleNamespace(token_to_seq=x, cu_seq_lens=x, block_table=x[:, None], total_seq_lens=1)
@@ -27,7 +27,7 @@ gfx938 = pytest.mark.skipif(
 @gfx938
 @pytest.mark.parametrize('page', [16, 32, 64, 128])
 def test_slots_page_boundaries_and_padded_table(page):
-    from hcu_adapter.kernels.dsv41_prefill_ops import slots_for_prefill
+    from hcu_adapter.kernels.dsv41_prefill_ops_triton import slots_for_prefill
 
     lengths = [1, page, page * 2 + 1, 259]
     offsets = torch.tensor([0] + lengths, device='cuda').cumsum(0).int()
@@ -45,7 +45,7 @@ def test_slots_page_boundaries_and_padded_table(page):
 @gfx938
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 def test_rope_preserves_prefix_and_rounding(dtype):
-    from hcu_adapter.kernels.dsv41_prefill_ops import rotate_prefill
+    from hcu_adapter.kernels.dsv41_prefill_ops_triton import rotate_prefill
 
     q = torch.randn((257, 32, 128), dtype=torch.bfloat16, device='cuda')
     positions = torch.arange(256, -1, -1, device='cuda', dtype=torch.int32)
