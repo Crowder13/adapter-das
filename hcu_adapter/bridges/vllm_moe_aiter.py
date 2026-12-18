@@ -379,7 +379,9 @@ class HcuUnquantizedAiterCompatibility:
         if _OP is None:
             raise RuntimeError("HCU AITER operator must be prepared before apply")
         if expert_map is not None:
-            expert_map = expert_map[:_vendor_mask_size(self.architecture, expert_map.shape[0])]
+            size = _vendor_mask_size(self.architecture, expert_map.shape[0])
+            if size != expert_map.shape[0]:
+                expert_map = expert_map[:size]
         result = _OP(
             hidden_states,
             w1,
