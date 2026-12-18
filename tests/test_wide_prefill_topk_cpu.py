@@ -3,6 +3,7 @@
 """CPU contract and IEEE-754 numerical model checks for TRA-169 wide prefill TopK."""
 import ast
 import math
+import os
 from pathlib import Path
 import struct
 import sys
@@ -238,6 +239,28 @@ class WidePrefillTopkContractTests(unittest.TestCase):
                 logits.topk.assert_called_once()
                 wide.reset_mock()
                 torch.empty.reset_mock()
+
+    def test_master_switch_disables_fp8_wide_prefill(self):
+        tree = ast.parse(FP8_INDEXER.read_text(encoding='utf-8'))
+        funcs = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                 and node.name in ('_select', 'local_topk')]
+        torch = MagicMock()
+        ns = {'torch': torch}
+        exec(compile(ast.Module(body=funcs, type_ignores=[]), '<dispatch>', 'exec'), ns)
+        wide = Mock(return_value=True)
+        modules = {
+            'hcu_adapter.kernels.indexer_topk_lightop': SimpleNamespace(select_topk=Mock(return_value=None)),
+            'hcu_adapter.kernels.indexer_topk_post_triton': SimpleNamespace(finish_topk=Mock()),
+            'hcu_adapter.kernels.indexer_prefill_wide_topk_triton': SimpleNamespace(
+                select_wide_prefill_topk=wide),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(
+                os.environ, {'VLLM_HCU_USE_CUSTOM_OPS': '0'}):
+            logits = Mock(shape=(2, 65536), is_cuda=True)
+            out = Mock(shape=(2, 512))
+            ns['_select'](logits, 'starts', 'ends', out, None, 8, False, prefill=True)
+        wide.assert_not_called()
+        torch.empty.assert_not_called()
 
     def test_lightop_scratch_encoding(self):
         tree = ast.parse(LIGHTOP_TOPK.read_text(encoding='utf-8'))

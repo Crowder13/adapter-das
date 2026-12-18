@@ -321,7 +321,9 @@ def build():
                     return native
                 # Decode logits may span max_model_len even for short contexts.
                 # Only prefill chunks budget for a second full-width score buffer.
-                if (prefill and valid_lengths is None and rows >= 2
+                from hcu_adapter.infra import hcu_env
+                if (hcu_env.custom_ops_enabled() and prefill
+                        and valid_lengths is None and rows >= 2
                         and k == 512 and 32768 < width < 2**31):
                     from hcu_adapter.kernels.indexer_prefill_wide_topk_triton import (
                         select_wide_prefill_topk,
