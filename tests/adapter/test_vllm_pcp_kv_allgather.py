@@ -212,3 +212,12 @@ def test_fused_qnorm_rope_kv_insert_rejects_copied_non_owner_metadata(monkeypatc
     else:
         assert calls == ["gather", "insert"]
         assert short_extend_calls == [257]
+
+    # Head padding changes the output shape, so neither in-place path applies.
+    calls.clear()
+    short_extend_calls.clear()
+    layer.n_local_heads = 32
+    narrow = q[:, :32].contiguous()
+    assert layer._fused_qnorm_rope_kv_insert(narrow, kv, pos, active_meta) is narrow
+    assert calls == ["native"]
+    assert short_extend_calls == []
