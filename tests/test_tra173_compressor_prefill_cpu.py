@@ -378,11 +378,35 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
                 os.environ["VLLM_BATCH_INVARIANT"] = old_env
 
     @patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '1', 'VLLM_BATCH_INVARIANT': '0'})
+    def test_prebuilt_result_contract_and_decline(self):
+        mod, launches, _, Tensor, cleanup = _load_under_stub(vllm_batch_invariant=False)
+        self.addCleanup(cleanup)
+        device = SimpleNamespace(index=0)
+        x = Tensor((257, 5120), device=device)
+        w = Tensor((512, 5120), device=device)
+        op = Mock()
+        with patch.object(mod, '_hipblaslt_module', return_value=(0, SimpleNamespace(linear_bf16_fp32=op))):
+            for result in (object(), Tensor((257, 512), device=device),
+                           Tensor((257, 512), dtype="float32", device=SimpleNamespace(index=1)),
+                           Tensor((257, 1024), dtype="float32", device=device)):
+                op.return_value = result
+                with self.subTest(result=result), self.assertRaisesRegex(RuntimeError, "hipBLASLt.*FP32"):
+                    mod.bf16_to_fp32_mm(x, w)
+            self.assertFalse(launches)
+            for declined in (None, NotImplemented):
+                op.return_value = declined
+                self.assertEqual(mod.bf16_to_fp32_mm(x, w).dtype, "float32")
+            self.assertEqual(len(launches), 2)
+            op.side_effect = MemoryError("OOM")
+            with self.assertRaises(MemoryError):
+                mod.bf16_to_fp32_mm(x, w)
+
+    @patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '1', 'VLLM_BATCH_INVARIANT': '0'})
     def test_prebuilt_hipblaslt_dispatch(self):
         mod, launches, _, Tensor, cleanup = _load_under_stub(vllm_batch_invariant=False)
         self.addCleanup(cleanup)
-        op = Mock()
         device = SimpleNamespace(index=0)
+        op = Mock(return_value=Tensor((4096, 1024), dtype="float32", device=device))
         x = Tensor((4096, 5120), device=device)
         w = Tensor((1024, 5120), device=device)
         with patch.dict(sys.modules, {'hcu_tra173_bf16_fp32_lt': SimpleNamespace(linear_bf16_fp32=op)}):

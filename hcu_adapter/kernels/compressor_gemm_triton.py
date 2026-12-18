@@ -153,7 +153,14 @@ def _prefill_hipblaslt(x, weight):
         return None
     if x.is_neg() or weight.is_neg():
         return None
-    return provider[1].linear_bf16_fp32(x, weight)
+    result = provider[1].linear_bf16_fp32(x, weight)
+    if result is None or result is NotImplemented:
+        return None
+    if (not isinstance(result, torch.Tensor) or result.device != x.device
+            or result.dtype != torch.float32 or result.shape != (x.shape[0], weight.shape[0])):
+        raise RuntimeError('hipBLASLt compressor ABI mismatch: expected an FP32 tensor '
+                           'of shape (M, N) on the input device')
+    return result
 
 
 def bf16_to_fp32_mm(x, weight):
