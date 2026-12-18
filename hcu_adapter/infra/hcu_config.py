@@ -38,6 +38,8 @@ UI both render from it. status:
     production  default, fully gated
     validated   passed all gates, opt-in (or per-wheel auto rule)
     candidate   wired, awaiting its gate matrix
+    experimental  opt-in, outside the gate matrix -- selectable, never
+                  auto-picked
     broken      once shipped, now convicted of corruption -- selecting
                 raises at config load (env override still possible for
                 A/B triage)
