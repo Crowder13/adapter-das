@@ -177,6 +177,7 @@
   "tests/kernels/test_weak_ref_decouple.py",
   "tests/test_indexpool_top511_gfx936_admission.py",
   "tests/test_ops_cpu.py",
+  "tests/test_prefill_top512_dispatch.py",
   "tests/test_vllm_expert_gather_bridge.py",
   "tests/test_vllm_ihc_bridge.py",
   "tests/vendor/test_flash_attn.py"

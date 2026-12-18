@@ -88,3 +88,52 @@ def test_wide_top512_direct_and_strided_output(monkeypatch):
     strided = torch.empty((rows, 1024), device='cuda', dtype=torch.int32)[:, ::2]
     assert wide.select_wide_prefill_topk(logits, starts, ends, strided)
     assert torch.equal(strided, ref)
+
+
+@gfx938
+@pytest.mark.parametrize('field', ['starts', 'lengths'])
+def test_top512_preserves_overlapping_metadata(monkeypatch, field):
+    from hcu_adapter.kernels import indexer_prefill_wide_topk_triton as wide
+
+    rows, width = 128, 32772
+    out = torch.empty((rows, 512), device='cuda', dtype=torch.int32)
+    starts = torch.arange(rows, device='cuda', dtype=torch.int32)
+    lengths = starts + 513
+    lengths[::2] -= 2
+    cols = torch.arange(width, device='cuda')
+    logits = torch.randn((rows, width), device='cuda')
+    logits.masked_fill_((cols < starts[:, None]) | (cols >= lengths[:, None]), -float('inf'))
+    ref = torch.empty_like(out)
+    monkeypatch.delenv('HCU_DSV41_PREFILL_TOP512', raising=False)
+    assert wide.select_wide_prefill_topk(logits, starts, lengths, ref)
+    alias = out[0, 17:17 + rows]
+    if field == 'starts':
+        starts = alias.copy_(starts)
+    else:
+        lengths = alias.copy_(lengths)
+    monkeypatch.setenv('HCU_DSV41_PREFILL_TOP512', '1')
+    monkeypatch.setattr(wide, '_emit512', None)
+    assert wide.select_wide_prefill_topk(logits, starts, lengths, out)
+    assert torch.equal(out, ref)
+
+
+@gfx938
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires a second device')
+def test_top512_uses_logits_device_and_restores_caller(monkeypatch):
+    from hcu_adapter.kernels import indexer_prefill_wide_topk_triton as wide
+
+    if getattr(torch.cuda.get_device_properties(1), 'gcnArchName', '').split(':')[0] != 'gfx938':
+        pytest.skip('requires gfx938 on device 1')
+    with torch.cuda.device(1):
+        logits = torch.randn((128, 32772), device='cuda')
+        starts = torch.zeros(128, device='cuda', dtype=torch.int32)
+        lengths = torch.full_like(starts, logits.shape[1])
+        ref = torch.empty((128, 512), device='cuda', dtype=torch.int32)
+        monkeypatch.delenv('HCU_DSV41_PREFILL_TOP512', raising=False)
+        assert wide.select_wide_prefill_topk(logits, starts, lengths, ref)
+    with torch.cuda.device(0):
+        out = torch.empty_like(ref)
+        monkeypatch.setenv('HCU_DSV41_PREFILL_TOP512', '1')
+        assert wide.select_wide_prefill_topk(logits, starts, lengths, out)
+        assert torch.cuda.current_device() == 0
+        assert torch.equal(out, ref)
