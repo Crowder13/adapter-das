@@ -67,9 +67,23 @@ def install() -> bool:
         _dgd.install()
     except ImportError:
         return False
-    installed = "deep_gemm" in sys.modules
-    if installed:
-        log.info(
-            "HCU adapter: vllm DeepGEMM bridge installed (DTK deep_gemm alias)"
-        )
-    return installed
+    if "deep_gemm" not in sys.modules:
+        return False
+    # vllm probes deep_gemm availability via importlib.util.find_spec
+    # (has_deep_gemm), which raises ValueError for a shim whose __spec__ is
+    # None. sglang only needs ``import deep_gemm``, so this __spec__ fixup is
+    # vllm-specific and stays here instead of the shared sglang-facing
+    # installer.
+    import importlib.machinery
+
+    import deepgemm as _dtk
+
+    origin = getattr(_dtk, "__file__", None)
+    for name in ("deep_gemm", "deep_gemm.utils", "deep_gemm.utils.layout"):
+        mod = sys.modules.get(name)
+        if mod is not None and getattr(mod, "__spec__", None) is None:
+            mod.__spec__ = importlib.machinery.ModuleSpec(
+                name, loader=None, origin=origin
+            )
+    log.info("HCU adapter: vllm DeepGEMM bridge installed (DTK deep_gemm alias)")
+    return True
