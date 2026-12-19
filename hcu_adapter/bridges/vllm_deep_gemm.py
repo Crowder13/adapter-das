@@ -47,7 +47,7 @@ def support_deep_gemm() -> bool:
     Consumed by ``_HcuPlatform.support_deep_gemm`` in ``vllm.py``. Requires the
     opt-in and a usable DTK ``deepgemm`` wheel (the shared alias source).
     """
-    if not _env.enabled("HCU_DEEPGEMM_BRIDGE"):
+    if not _env.vllm_custom_ops_allowed() or not _env.enabled("HCU_DEEPGEMM_BRIDGE"):
         return False
     return _dtk_deepgemm_available()
 
@@ -60,6 +60,12 @@ def _wrap_fp8_weight_packing(function, pack_weight, fallback):
 
     @functools.wraps(function)
     def _wrapped(a, b, d, *args, **kwargs):
+        # vllm.utils.deep_gemm appends this argument to every grouped call.
+        # The DTK/Triton paths consume logical FP32 scales, not UE8M0 casts.
+        if not kwargs.pop("disable_ue8m0_cast", True):
+            raise NotImplementedError(
+                "DTK DeepGEMM does not support UE8M0 scale casting"
+            )
         weight, scale = b
         if weight.dim() != 3:
             return function(a, b, d, *args, **kwargs)
@@ -84,10 +90,13 @@ def _wrap_fp8_weight_packing(function, pack_weight, fallback):
             weight.data_ptr(), tuple(weight.shape), weight.dtype,
             weight.device,
         )
-        packed_weight = packed.get(key)
-        if packed_weight is None:
+        version = getattr(weight, "_version", 0)
+        cached = packed.get(key)
+        if cached is None or cached[0] != version:
             packed_weight = pack_weight(weight.contiguous())
-            packed[key] = packed_weight
+            packed[key] = (version, packed_weight)
+        else:
+            packed_weight = cached[1]
         return function(a, (packed_weight, scale), d, *args, **kwargs)
 
     _wrapped._hcu_vllm_weight_packing = True
@@ -131,14 +140,44 @@ def _install_fp8_weight_packing(shim, dtk) -> None:
         )
 
 
+def _disable_vllm_e8m0_for_dtk() -> None:
+    """DTK and its fallback consume FP32 scales, not vllm's UE8M0 recipe."""
+    try:
+        from vllm.utils import deep_gemm as vllm_dg
+    except ImportError:
+        return
+    if getattr(
+        vllm_dg.is_deep_gemm_e8m0_used, "_hcu_vllm_fp32_scales", False
+    ):
+        return
+
+    def _use_fp32_scales() -> bool:
+        return False
+
+    _use_fp32_scales._hcu_vllm_fp32_scales = True
+    vllm_dg.is_deep_gemm_e8m0_used = _use_fp32_scales
+
+
 def install() -> bool:
     """Register the DTK ``deep_gemm`` alias for vllm (opt-in)."""
-    if not _env.enabled("HCU_DEEPGEMM_BRIDGE"):
+    if not _env.vllm_custom_ops_allowed() or not _env.enabled("HCU_DEEPGEMM_BRIDGE"):
         log.info(
             "HCU adapter: vllm DeepGEMM bridge disabled (HCU_DEEPGEMM_BRIDGE=0)"
         )
         return False
     if not _dtk_deepgemm_available():
+        return False
+    import deepgemm as _dtk
+
+    existing = sys.modules.get("deep_gemm")
+    if (
+        existing is not None
+        and getattr(existing, "dtk_deepgemm", None) is not _dtk
+    ):
+        log.warning(
+            "HCU adapter: deep_gemm already loaded by another provider; "
+            "leaving it unchanged"
+        )
         return False
     from ..features.deep_gemm import deep_gemm_dtk as _dgd
 
@@ -146,7 +185,8 @@ def install() -> bool:
         _dgd.install()
     except ImportError:
         return False
-    if "deep_gemm" not in sys.modules:
+    shim = sys.modules.get("deep_gemm")
+    if shim is None or getattr(shim, "dtk_deepgemm", None) is not _dtk:
         return False
     # vllm probes deep_gemm availability via importlib.util.find_spec
     # (has_deep_gemm), which raises ValueError for a shim whose __spec__ is
@@ -155,8 +195,6 @@ def install() -> bool:
     # installer.
     import importlib.machinery
 
-    import deepgemm as _dtk
-
     origin = getattr(_dtk, "__file__", None)
     for name in ("deep_gemm", "deep_gemm.utils", "deep_gemm.utils.layout"):
         mod = sys.modules.get(name)
@@ -164,6 +202,7 @@ def install() -> bool:
             mod.__spec__ = importlib.machinery.ModuleSpec(
                 name, loader=None, origin=origin
             )
-    _install_fp8_weight_packing(sys.modules["deep_gemm"], _dtk)
+    _install_fp8_weight_packing(shim, _dtk)
+    _disable_vllm_e8m0_for_dtk()
     log.info("HCU adapter: vllm DeepGEMM bridge installed (DTK deep_gemm alias)")
     return True

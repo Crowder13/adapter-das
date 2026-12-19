@@ -29,6 +29,13 @@ def _run(script, extra_env=None):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_custom_ops_master_switch_disables():
+    _run(r"""
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is False
+""", extra_env={"HCU_DEEPEP_BRIDGE": "1", "VLLM_HCU_USE_CUSTOM_OPS": "0"})
+
+
 def test_optout_disabled():
     # Explicit =0 disables the bridge even when the DTK wheel is present.
     _run(r"""
@@ -43,15 +50,17 @@ def test_default_enabled_applies_patch():
     # HCU_DEEPEP_BRIDGE registry default is 1: with a DTK wheel present the
     # host-agnostic dispatch patch is applied without any explicit env.
     _run(r"""
-import sys, types, torch
+import sys, types, torch, inspect
 class Buffer:
     def low_latency_dispatch(self, x, topk_idx, topk_weight, num_max, num_experts, quant_type=1, **kw):
         return (None, None), None, None, None, None
 m = types.ModuleType("deep_ep"); m.Buffer = Buffer
 sys.modules["deep_ep"] = m
+native_signature = inspect.signature(Buffer.low_latency_dispatch)
 from hcu_adapter.bridges import vllm_deep_ep
 assert vllm_deep_ep.install() is True
 assert Buffer.low_latency_dispatch.__name__ == "_ll_dispatch_v0521"
+assert inspect.signature(Buffer.low_latency_dispatch) == native_signature
 """)
 
 

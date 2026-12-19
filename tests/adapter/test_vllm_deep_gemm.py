@@ -44,6 +44,14 @@ assert "deep_gemm" not in sys.modules
 """)
 
 
+def test_custom_ops_master_switch_disables():
+    _run(r"""
+from hcu_adapter.bridges import vllm_deep_gemm
+assert vllm_deep_gemm.support_deep_gemm() is False
+assert vllm_deep_gemm.install() is False
+""", extra_env={"HCU_DEEPGEMM_BRIDGE": "1", "VLLM_HCU_USE_CUSTOM_OPS": "0"})
+
+
 def test_explicit_optout_disabled():
     _run(r"""
 import sys
@@ -89,14 +97,44 @@ sys.modules["deepgemm"] = raw
 for k in list(sys.modules):
     if k == "deep_gemm" or k.startswith("deep_gemm."):
         del sys.modules[k]
+vllm_pkg = types.ModuleType("vllm")
+vllm_utils = types.ModuleType("vllm.utils")
+vllm_dg = types.ModuleType("vllm.utils.deep_gemm")
+vllm_dg.is_deep_gemm_e8m0_used = lambda: True
+vllm_utils.deep_gemm = vllm_dg
+sys.modules["vllm"] = vllm_pkg
+sys.modules["vllm.utils"] = vllm_utils
+sys.modules["vllm.utils.deep_gemm"] = vllm_dg
 
 from hcu_adapter.bridges import vllm_deep_gemm
 assert vllm_deep_gemm.support_deep_gemm() is True
 assert vllm_deep_gemm.install() is True
+assert vllm_dg.is_deep_gemm_e8m0_used() is False
 shim = sys.modules["deep_gemm"]
 for name in ("deep_gemm", "deep_gemm.utils", "deep_gemm.utils.layout"):
     assert sys.modules[name].__spec__ is not None, name
     assert importlib.util.find_spec(name) is not None, name
+""", extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
+
+
+def test_preloaded_third_party_deep_gemm_is_not_modified():
+    _run(r"""
+import sys
+import types
+
+third_party = types.ModuleType("deep_gemm")
+third_party.__spec__ = None
+sentinel = lambda *a, **k: "third-party"
+third_party.m_grouped_fp8_gemm_nt_contiguous = sentinel
+raw = types.ModuleType("deepgemm")
+sys.modules["deep_gemm"] = third_party
+sys.modules["deepgemm"] = raw
+from hcu_adapter.bridges import vllm_deep_gemm
+assert vllm_deep_gemm.install() is False
+assert sys.modules["deep_gemm"] is third_party
+assert third_party.__spec__ is None
+assert third_party.m_grouped_fp8_gemm_nt_contiguous is sentinel
+assert "deep_gemm.utils" not in sys.modules
 """, extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
 
 
@@ -113,6 +151,7 @@ class Weight:
         self.shape = shape
         self.dtype = "fp8"
         self.device = "cpu"
+        self._version = 0
     def dim(self):
         return len(self.shape)
     def numel(self):
@@ -134,6 +173,7 @@ def pack(weight):
     packs.append(weight)
     return Weight((2, 2, 8, 2, 4, 16, 16))
 def gemm(a, b, d, *args, **kwargs):
+    assert "disable_ue8m0_cast" not in kwargs
     return b[0]
 raw.pack_fp8_contiguous_weight = pack
 raw.pack_fp8_masked_weight = pack
@@ -152,13 +192,19 @@ args = (
     None,
 )
 shim = sys.modules["deep_gemm"]
-first = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
+first = shim.m_grouped_fp8_gemm_nt_contiguous(
+    *args, disable_ue8m0_cast=True
+)
 second = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
 assert first is second and first.dim() == 7
 assert len(packs) == 1
+weight._version += 1
+updated = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
+assert updated is not first and updated.dim() == 7
+assert len(packs) == 2
 masked = shim.m_grouped_fp8_gemm_nt_masked(*args)
 assert masked.dim() == 7
-assert len(packs) == 2
+assert len(packs) == 3
 
 fallback_calls = []
 def fallback(*args):
@@ -170,6 +216,6 @@ block_args = (
     (weight, Weight((2, 2, 2))),
     None,
 )
-assert wrapped(*block_args) == "block-scale-fallback"
-assert len(fallback_calls) == 1 and len(packs) == 2
+assert wrapped(*block_args, disable_ue8m0_cast=True) == "block-scale-fallback"
+assert len(fallback_calls) == 1 and len(packs) == 3
 """, extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
