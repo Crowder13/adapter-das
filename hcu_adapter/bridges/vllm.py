@@ -544,11 +544,8 @@ def _hcu_platform_class() -> type:
 
         @classmethod
         def support_deep_gemm(cls) -> bool:
-            # HCU ships DeepGEMM through the DTK ``deepgemm`` wheel; report
-            # support so vllm's DeepGEMM paths activate (the opt-in and wheel
-            # probe live in vllm_deep_gemm.support_deep_gemm). The base
-            # ROCm/CUDA gate is Hopper/Blackwell-only and never matches HCU,
-            # so it would always veto DeepGEMM here.
+            # Only advertise the installed HCU grouped provider, not any
+            # importable deep_gemm package on the host.
             from .vllm_deep_gemm import support_deep_gemm as _sdg
 
             return _sdg()

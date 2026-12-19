@@ -20,6 +20,7 @@ still needs a multi-HCU MoE environment to validate; the unit test only pins the
 signature-translation contract on a mocked buffer.
 """
 import importlib.util
+import inspect
 import logging
 import sys
 
@@ -30,29 +31,32 @@ log = logging.getLogger("hcu.adapter")
 
 def install() -> bool:
     """Install the DTK dispatch translation while preserving its public API."""
-    if not _env.vllm_custom_ops_allowed() or not _env.enabled("HCU_DEEPEP_BRIDGE"):
+    # Explicit DeepEP LL still needs the DTK ABI when optional ops are off.
+    if not _env.enabled("HCU_DEEPEP_BRIDGE"):
         return False
-    if "deep_ep" not in sys.modules:
-        try:
-            if importlib.util.find_spec("deep_ep") is None:
-                return False
-        except (ImportError, ValueError):
+    try:
+        if "deep_ep" not in sys.modules and importlib.util.find_spec("deep_ep") is None:
             return False
-    # Reuse the host-agnostic translation, but do not let its *args/**kwargs
-    # compatibility facade hide the native DTK signature from Channel-FP8 and
-    # deepep_auto introspection.
-    import inspect
+        import deep_ep
 
-    import deep_ep
+        original = deep_ep.Buffer.low_latency_dispatch
+        native = getattr(original, "_hcu_quant_type_dispatch", original)
+        native_signature = inspect.signature(native)
+    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+        log.warning("Skipping optional DeepEP dispatch bridge: %s", exc)
+        return False
 
-    original = deep_ep.Buffer.low_latency_dispatch
-    native = getattr(original, "_hcu_quant_type_dispatch", original)
-    native_signature = inspect.signature(native)
-    from . import sglang_deep_ep
+    params = native_signature.parameters
+    if "use_fp8" in params or not {"quant_type", "topk_weight"} <= params.keys():
+        return False
+    if not getattr(original, "_hcu_accepts_quant_type", False):
+        from . import sglang_deep_ep
 
-    sglang_deep_ep.install(_env)
+        sglang_deep_ep.install(_env)
     patched = deep_ep.Buffer.low_latency_dispatch
-    if getattr(patched, "_hcu_accepts_quant_type", False):
-        patched.__signature__ = native_signature
+    if not getattr(patched, "_hcu_accepts_quant_type", False):
+        return False
+    # Channel-FP8/auto inspect the native wire fields on the bound method.
+    patched.__signature__ = native_signature
     log.info("HCU adapter: vllm DeepEP bridge installed (DTK deep_ep dispatch)")
     return True

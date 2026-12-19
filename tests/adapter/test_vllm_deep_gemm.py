@@ -20,7 +20,9 @@ def _run(script, extra_env=None):
     root = Path(__file__).resolve().parents[2]
     env = dict(os.environ, HCU_ADAPTER_HOST="none", HIP_VISIBLE_DEVICES="",
                CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(root))
-    env.pop("HCU_DEEPGEMM_BRIDGE", None)
+    for key in ("HCU_DEEPGEMM_BRIDGE", "VLLM_HCU_USE_CUSTOM_OPS", "HCU_CONFIG",
+                "HCU_TRITON_CONTIG", "HCU_TRITON_MASKED_FP8"):
+        env.pop(key, None)
     if extra_env:
         env.update(extra_env)
     result = subprocess.run(
@@ -79,6 +81,25 @@ assert "deep_gemm" not in sys.modules
 """, extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
 
 
+def test_invalid_master_and_disabled_block_kernels():
+    _run(r"""
+import os, sys
+from hcu_adapter.bridges import vllm_deep_gemm as bridge
+try:
+    bridge.install()
+except ValueError as exc:
+    assert 'VLLM_HCU_USE_CUSTOM_OPS' in str(exc)
+else:
+    raise AssertionError('invalid master switch accepted')
+os.environ.pop('VLLM_HCU_USE_CUSTOM_OPS')
+for key in ('HCU_TRITON_MASKED_FP8', 'HCU_TRITON_CONTIG'):
+    os.environ[key] = '0'
+    assert not bridge.install() and not bridge.support_deep_gemm()
+    del os.environ[key]
+assert 'deepgemm' not in sys.modules
+""", extra_env={"HCU_DEEPGEMM_BRIDGE": "1", "VLLM_HCU_USE_CUSTOM_OPS": "invalid"})
+
+
 def test_optin_install_registers_findable_deep_gemm():
     # Core vllm contract: after install the shim is importable AND find_spec
     # resolves it (a None __spec__ would make vllm's has_deep_gemm raise).
@@ -97,20 +118,52 @@ sys.modules["deepgemm"] = raw
 for k in list(sys.modules):
     if k == "deep_gemm" or k.startswith("deep_gemm."):
         del sys.modules[k]
-vllm_pkg = types.ModuleType("vllm")
-vllm_utils = types.ModuleType("vllm.utils")
-vllm_dg = types.ModuleType("vllm.utils.deep_gemm")
-vllm_dg.is_deep_gemm_e8m0_used = lambda: True
-vllm_utils.deep_gemm = vllm_dg
-sys.modules["vllm"] = vllm_pkg
-sys.modules["vllm.utils"] = vllm_utils
-sys.modules["vllm.utils.deep_gemm"] = vllm_dg
+import torch
+raw.fp8_gemm = lambda *a, **kw: None
+raw._get_current_gfx_arch = lambda: 'gfx936'
+raw.m_grouped_fp8_gemm_nt_masked = lambda *a, **kw: 'wrong provider'
+for suffix, symbols in {
+    'deep_gemm_fp8_triton': ('m_grouped_fp8_gemm_nt_contiguous', 'fp8_m_grouped_gemm_nt_masked'),
+    'deep_gemm_contig_triton': ('m_grouped_bf16_gemm_nt_contiguous',
+        'get_mk_alignment_for_contiguous_layout', 'set_mk_alignment_for_contiguous_layout'),
+    'deep_gemm_masked_triton': ('m_grouped_bf16_gemm_nt_masked',),
+}.items():
+    module = types.ModuleType('hcu_adapter.features.deep_gemm.' + suffix)
+    for name in symbols:
+        setattr(module, name, lambda *a, _name=name: _name)
+    sys.modules[module.__name__] = module
 
 from hcu_adapter.bridges import vllm_deep_gemm
-assert vllm_deep_gemm.support_deep_gemm() is True
+assert vllm_deep_gemm.support_deep_gemm() is False
+impl = sys.modules['hcu_adapter.features.deep_gemm.deep_gemm_fp8_triton']
+masked_impl = impl.fp8_m_grouped_gemm_nt_masked
+impl.fp8_m_grouped_gemm_nt_masked = None
+assert not vllm_deep_gemm.install() and 'deep_gemm' not in sys.modules
+impl.fp8_m_grouped_gemm_nt_masked = masked_impl
 assert vllm_deep_gemm.install() is True
-assert vllm_dg.is_deep_gemm_e8m0_used() is False
+assert vllm_deep_gemm.support_deep_gemm() is True
 shim = sys.modules["deep_gemm"]
+assert not hasattr(shim, 'fp8_gemm_nt') and hasattr(raw, 'fp8_gemm')
+first = shim.m_grouped_fp8_gemm_nt_contiguous
+assert vllm_deep_gemm.install() and shim.m_grouped_fp8_gemm_nt_contiguous is first
+scale = torch.ones(2, 2, 2)
+kwargs = dict(sf=scale, mn=256, k=256, recipe=(1,128,128), num_groups=2,
+              is_sfa=False, disable_ue8m0_cast=True)
+assert shim.transform_sf_into_required_layout(**kwargs) is scale
+for bad in (dict(sf=scale.int()), dict(k=512), dict(disable_ue8m0_cast=False)):
+    try:
+        shim.transform_sf_into_required_layout(**(kwargs | bad))
+    except (ValueError, NotImplementedError):
+        pass
+    else:
+        raise AssertionError('invalid scale contract accepted')
+b = (torch.empty(2,256,256), scale)
+assert first(None, b, None, None, disable_ue8m0_cast=True) == 'm_grouped_fp8_gemm_nt_contiguous'
+masked = shim.m_grouped_fp8_gemm_nt_masked
+assert masked is shim.fp8_m_grouped_gemm_nt_masked
+assert masked(None, b, None, None, 16, disable_ue8m0_cast=True) == 'fp8_m_grouped_gemm_nt_masked'
+del shim.transform_sf_into_required_layout
+assert not vllm_deep_gemm.support_deep_gemm()
 for name in ("deep_gemm", "deep_gemm.utils", "deep_gemm.utils.layout"):
     assert sys.modules[name].__spec__ is not None, name
     assert importlib.util.find_spec(name) is not None, name
@@ -131,6 +184,7 @@ sys.modules["deep_gemm"] = third_party
 sys.modules["deepgemm"] = raw
 from hcu_adapter.bridges import vllm_deep_gemm
 assert vllm_deep_gemm.install() is False
+assert not vllm_deep_gemm.support_deep_gemm()
 assert sys.modules["deep_gemm"] is third_party
 assert third_party.__spec__ is None
 assert third_party.m_grouped_fp8_gemm_nt_contiguous is sentinel
@@ -138,84 +192,30 @@ assert "deep_gemm.utils" not in sys.modules
 """, extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
 
 
-def test_fp8_native_weights_are_packed_once_for_dtk():
-    # gfx938's contiguous/masked FP8 kernels require 7-D packed weights,
-    # while vllm owns native [E, N, K] tensors. The vllm-only wrapper packs
-    # each storage once and repeated install() calls do not stack wrappers.
+def test_channel_pack_follows_reloads_and_accepts_prepacked_weights():
     _run(r"""
-import sys
-import types
+import torch
+from hcu_adapter.bridges.vllm_deep_gemm import _grouped
 
-class Weight:
-    def __init__(self, shape):
-        self.shape = shape
-        self.dtype = "fp8"
-        self.device = "cpu"
-        self._version = 0
-    def dim(self):
-        return len(self.shape)
-    def numel(self):
-        result = 1
-        for size in self.shape:
-            result *= size
-        return result
-    def data_ptr(self):
-        return 12345
-    def contiguous(self):
-        return self
-
-packs = []
-raw = types.ModuleType("deepgemm")
-raw.__file__ = "<fake-deepgemm>"
-raw._get_current_gfx_arch = lambda: "gfx938"
 def pack(weight):
-    assert weight.dim() == 3
-    packs.append(weight)
-    return Weight((2, 2, 8, 2, 4, 16, 16))
-def gemm(a, b, d, *args, **kwargs):
-    assert "disable_ue8m0_cast" not in kwargs
+    return weight.clone().view(2, 2, 8, 2, 4, 16, 16)
+
+def native(a, b, output):
     return b[0]
-raw.pack_fp8_contiguous_weight = pack
-raw.pack_fp8_masked_weight = pack
-raw.m_grouped_fp8_gemm_nt_contiguous = gemm
-raw.m_grouped_fp8_gemm_nt_masked = gemm
-sys.modules["deepgemm"] = raw
 
-from hcu_adapter.bridges import vllm_deep_gemm
-assert vllm_deep_gemm.install() is True
-assert vllm_deep_gemm.install() is True
-weight = Weight((2, 256, 128))
-activation = Weight((512, 128))
-args = (
-    (activation, Weight((512,))),
-    (weight, Weight((2, 256))),
-    None,
-)
-shim = sys.modules["deep_gemm"]
-first = shim.m_grouped_fp8_gemm_nt_contiguous(
-    *args, disable_ue8m0_cast=True
-)
-second = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
-assert first is second and first.dim() == 7
-assert len(packs) == 1
-weight._version += 1
-updated = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
-assert updated is not first and updated.dim() == 7
-assert len(packs) == 2
-masked = shim.m_grouped_fp8_gemm_nt_masked(*args)
-assert masked.dim() == 7
-assert len(packs) == 3
+dispatch = _grouped(None, native, pack)
+def run(w):
+    return dispatch((torch.empty(4,128), torch.ones(4)),
+                    (w, torch.ones(2,256)), None, disable_ue8m0_cast=True)
 
-fallback_calls = []
-def fallback(*args):
-    fallback_calls.append(args)
-    return "block-scale-fallback"
-wrapped = vllm_deep_gemm._wrap_fp8_weight_packing(gemm, pack, fallback)
-block_args = (
-    (activation, Weight((512, 2))),
-    (weight, Weight((2, 2, 2))),
-    None,
-)
-assert wrapped(*block_args, disable_ue8m0_cast=True) == "block-scale-fallback"
-assert len(fallback_calls) == 1 and len(packs) == 3
-""", extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
+weight = torch.nn.Parameter(torch.ones(2,256,128).to(torch.float8_e4m3fn),
+                            requires_grad=False)
+first = run(weight)
+assert first.dim() == 7 and first.float().min() == 1
+assert run(first) is first
+weight.data.copy_(torch.zeros_like(weight))
+assert run(weight).float().max() == 0
+with torch.inference_mode():
+    fresh = weight.clone()
+    assert fresh.is_inference() and run(fresh).float().max() == 0
+""")
