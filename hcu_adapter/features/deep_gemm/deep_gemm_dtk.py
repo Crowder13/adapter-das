@@ -300,6 +300,21 @@ def install():
 
         shim.fp8_gemm_nt = _fp8_gemm_nt
 
+    # vllm resolves deep_gemm availability through importlib.util.find_spec
+    # (vllm.utils.deep_gemm.has_deep_gemm -> import_utils._has_module), which
+    # raises ValueError for a sys.modules-registered shim whose __spec__ is
+    # None. sglang only needs ``import deep_gemm`` so it never consulted
+    # __spec__; give the shim and its submodules a real ModuleSpec so vllm's
+    # find_spec returns normally instead of raising. No effect on sglang.
+    import importlib.machinery
+
+    _origin = getattr(deepgemm, "__file__", None)
+    for _mod in (shim, utils, layout):
+        if getattr(_mod, "__spec__", None) is None:
+            _mod.__spec__ = importlib.machinery.ModuleSpec(
+                _mod.__name__, loader=None, origin=_origin
+            )
+
     sys.modules["deep_gemm"] = shim
     sys.modules["deep_gemm.utils"] = utils
     sys.modules["deep_gemm.utils.layout"] = layout

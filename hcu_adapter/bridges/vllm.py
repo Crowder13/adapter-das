@@ -543,6 +543,17 @@ def _hcu_platform_class() -> type:
                 parallel.worker_cls = cls._worker_selector(parallel.worker_cls, vllm_config)
 
         @classmethod
+        def support_deep_gemm(cls) -> bool:
+            # HCU ships DeepGEMM through the DTK ``deepgemm`` wheel; report
+            # support so vllm's DeepGEMM paths activate (the opt-in and wheel
+            # probe live in vllm_deep_gemm.support_deep_gemm). The base
+            # ROCm/CUDA gate is Hopper/Blackwell-only and never matches HCU,
+            # so it would always veto DeepGEMM here.
+            from .vllm_deep_gemm import support_deep_gemm as _sdg
+
+            return _sdg()
+
+        @classmethod
         def get_kv_cache_config_builder_cls(cls, vllm_config) -> str:
             require_runtime_healthy()
             from .vllm_kv_cache import select_kv_cache_builder
@@ -696,6 +707,11 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_tokenizer_aliases import install as install_tokenizer_aliases
 
         install_tokenizer_aliases()
+        from hcu_adapter.bridges import vllm_deep_gemm
+
+        # Register the DTK deep_gemm alias before any FP8/MoE path resolves it;
+        # vllm gates DeepGEMM on has_deep_gemm() plus the HCU platform override.
+        vllm_deep_gemm.install()
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
