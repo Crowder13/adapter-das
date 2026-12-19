@@ -18,7 +18,7 @@ Unlike sglang's bare ``import deep_gemm``, vllm probes availability with
 ``importlib.util.find_spec``; the shim therefore needs a real ``__spec__``,
 which ``deep_gemm_dtk.install()`` sets.
 
-Opt-in via ``HCU_DEEPGEMM_BRIDGE`` (default on unless ``=0``). With no DTK
+Opt-in via ``HCU_DEEPGEMM_BRIDGE`` (default off unless ``=1``). With no DTK
 ``deepgemm`` wheel the probe returns None and vllm keeps its vendored/fallback
 GEMM path instead of a partial import.
 """
@@ -50,6 +50,85 @@ def support_deep_gemm() -> bool:
     if not _env.enabled("HCU_DEEPGEMM_BRIDGE"):
         return False
     return _dtk_deepgemm_available()
+
+
+def _wrap_fp8_weight_packing(function, pack_weight, fallback):
+    """Dispatch between DTK per-channel and Triton 128x128-block recipes."""
+    packed = {}
+
+    import functools
+
+    @functools.wraps(function)
+    def _wrapped(a, b, d, *args, **kwargs):
+        weight, scale = b
+        if weight.dim() != 3:
+            return function(a, b, d, *args, **kwargs)
+        try:
+            a_tensor, a_scale = a
+            a_rows = a_tensor.numel() // a_tensor.shape[-1]
+            b_rows = weight.numel() // weight.shape[-1]
+            dtk_scales = (
+                a_scale.numel() == a_rows and scale.numel() == b_rows
+            )
+        except (AttributeError, IndexError, TypeError, ZeroDivisionError):
+            dtk_scales = False
+        if not dtk_scales:
+            if fallback is None or fallback is function:
+                raise NotImplementedError(
+                    "DTK gfx938 FP8 grouped GEMM requires per-token "
+                    "activation scales and per-output-channel weight scales; "
+                    "vllm 128x128 block scales need the Triton fallback"
+                )
+            return fallback(a, b, d, *args, **kwargs)
+        key = (
+            weight.data_ptr(), tuple(weight.shape), weight.dtype,
+            weight.device,
+        )
+        packed_weight = packed.get(key)
+        if packed_weight is None:
+            packed_weight = pack_weight(weight.contiguous())
+            packed[key] = packed_weight
+        return function(a, (packed_weight, scale), d, *args, **kwargs)
+
+    _wrapped._hcu_vllm_weight_packing = True
+    return _wrapped
+
+
+def _install_fp8_weight_packing(shim, dtk) -> None:
+    # gfx938 rejects vllm's native 3-D FP8 weights ("packed_weight must be
+    # 7D"). Pack once per weight storage; repeated installs must not stack
+    # wrappers or allocate another packed copy. Use the DTK entry only for
+    # its supported scale recipe, preserving vllm's 128x128-block fallback.
+    get_arch = getattr(dtk, "_get_current_gfx_arch", None)
+    if get_arch is None:
+        try:
+            contiguous = importlib.import_module(
+                "deepgemm.m_group_gemm_nt_contiguous"
+            )
+            get_arch = getattr(contiguous, "_get_current_gfx_arch", None)
+        except ImportError:
+            return
+    if get_arch is None or get_arch() != "gfx938":
+        return
+    for entry, pack_name in (
+        ("m_grouped_fp8_gemm_nt_contiguous", "pack_fp8_contiguous_weight"),
+        ("m_grouped_fp8_gemm_nt_masked", "pack_fp8_masked_weight"),
+    ):
+        current = getattr(shim, entry, None)
+        function = getattr(dtk, entry, None)
+        pack_weight = getattr(dtk, pack_name, None)
+        if (
+            function is None or pack_weight is None
+            or getattr(current, "_hcu_vllm_weight_packing", False)
+        ):
+            continue
+        fallback = current
+        if entry == "m_grouped_fp8_gemm_nt_masked":
+            fallback = getattr(shim, "fp8_m_grouped_gemm_nt_masked", current)
+        setattr(
+            shim, entry,
+            _wrap_fp8_weight_packing(function, pack_weight, fallback),
+        )
 
 
 def install() -> bool:
@@ -85,5 +164,6 @@ def install() -> bool:
             mod.__spec__ = importlib.machinery.ModuleSpec(
                 name, loader=None, origin=origin
             )
+    _install_fp8_weight_packing(sys.modules["deep_gemm"], _dtk)
     log.info("HCU adapter: vllm DeepGEMM bridge installed (DTK deep_gemm alias)")
     return True

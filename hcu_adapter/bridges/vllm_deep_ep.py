@@ -15,7 +15,7 @@ vllm's DeepEP MoE path (``fused_moe/prepare_finalize/deepep_ll.py``) runs
 zero-modification. ``low_latency_combine`` already matches upstream
 (x, topk_idx, topk_weights, handle), so only dispatch needs translation.
 
-Opt-in via ``HCU_DEEPEP_BRIDGE`` (registry default 0). Multi-card EP correctness
+Enabled via ``HCU_DEEPEP_BRIDGE`` (registry default 1). Multi-card EP correctness
 still needs a multi-HCU MoE environment to validate; the unit test only pins the
 signature-translation contract on a mocked buffer.
 """

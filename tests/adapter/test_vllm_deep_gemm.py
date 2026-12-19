@@ -98,3 +98,78 @@ for name in ("deep_gemm", "deep_gemm.utils", "deep_gemm.utils.layout"):
     assert sys.modules[name].__spec__ is not None, name
     assert importlib.util.find_spec(name) is not None, name
 """, extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
+
+
+def test_fp8_native_weights_are_packed_once_for_dtk():
+    # gfx938's contiguous/masked FP8 kernels require 7-D packed weights,
+    # while vllm owns native [E, N, K] tensors. The vllm-only wrapper packs
+    # each storage once and repeated install() calls do not stack wrappers.
+    _run(r"""
+import sys
+import types
+
+class Weight:
+    def __init__(self, shape):
+        self.shape = shape
+        self.dtype = "fp8"
+        self.device = "cpu"
+    def dim(self):
+        return len(self.shape)
+    def numel(self):
+        result = 1
+        for size in self.shape:
+            result *= size
+        return result
+    def data_ptr(self):
+        return 12345
+    def contiguous(self):
+        return self
+
+packs = []
+raw = types.ModuleType("deepgemm")
+raw.__file__ = "<fake-deepgemm>"
+raw._get_current_gfx_arch = lambda: "gfx938"
+def pack(weight):
+    assert weight.dim() == 3
+    packs.append(weight)
+    return Weight((2, 2, 8, 2, 4, 16, 16))
+def gemm(a, b, d, *args, **kwargs):
+    return b[0]
+raw.pack_fp8_contiguous_weight = pack
+raw.pack_fp8_masked_weight = pack
+raw.m_grouped_fp8_gemm_nt_contiguous = gemm
+raw.m_grouped_fp8_gemm_nt_masked = gemm
+sys.modules["deepgemm"] = raw
+
+from hcu_adapter.bridges import vllm_deep_gemm
+assert vllm_deep_gemm.install() is True
+assert vllm_deep_gemm.install() is True
+weight = Weight((2, 256, 128))
+activation = Weight((512, 128))
+args = (
+    (activation, Weight((512,))),
+    (weight, Weight((2, 256))),
+    None,
+)
+shim = sys.modules["deep_gemm"]
+first = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
+second = shim.m_grouped_fp8_gemm_nt_contiguous(*args)
+assert first is second and first.dim() == 7
+assert len(packs) == 1
+masked = shim.m_grouped_fp8_gemm_nt_masked(*args)
+assert masked.dim() == 7
+assert len(packs) == 2
+
+fallback_calls = []
+def fallback(*args):
+    fallback_calls.append(args)
+    return "block-scale-fallback"
+wrapped = vllm_deep_gemm._wrap_fp8_weight_packing(gemm, pack, fallback)
+block_args = (
+    (activation, Weight((512, 2))),
+    (weight, Weight((2, 2, 2))),
+    None,
+)
+assert wrapped(*block_args) == "block-scale-fallback"
+assert len(fallback_calls) == 1 and len(packs) == 2
+""", extra_env={"HCU_DEEPGEMM_BRIDGE": "1"})
