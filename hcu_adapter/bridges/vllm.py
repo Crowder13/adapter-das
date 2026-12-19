@@ -712,6 +712,11 @@ def hcu_runtime_plugin() -> None:
         # Register the DTK deep_gemm alias before any FP8/MoE path resolves it;
         # vllm gates DeepGEMM on has_deep_gemm() plus the HCU platform override.
         vllm_deep_gemm.install()
+        from hcu_adapter.bridges import vllm_deep_ep
+
+        # DeepEP: translate vllm's upstream deep_ep dispatch signature to the
+        # DTK fork (host-agnostic Buffer patch), for the MoE EP path.
+        vllm_deep_ep.install()
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
