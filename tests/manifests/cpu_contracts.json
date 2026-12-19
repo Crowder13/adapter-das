@@ -70,6 +70,7 @@
   "tests/adapter/test_input_quant_int8_compiled.py",
   "tests/adapter/test_int8_audit_emb_recursion.py",
   "tests/adapter/test_int8_linear_bridge.py",
+  "tests/adapter/test_jit_act_vec_width.py",
   "tests/adapter/test_jit_build_log.py",
   "tests/adapter/test_jit_fp8_ffi.py",
   "tests/adapter/test_jit_fp8_ffi_tree_face_drift.py",
