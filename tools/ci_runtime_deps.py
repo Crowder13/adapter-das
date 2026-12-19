@@ -22,7 +22,11 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # py3.9/3.10: the PR CPU job imports this tool there
+    import tomli as tomllib
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
