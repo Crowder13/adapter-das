@@ -714,7 +714,7 @@ def test_include_entries_prepended_after_binding_keep_priority(source, tmp_path)
     )
 
 
-def test_nvcc_denormal_switch_is_dropped_from_the_device_flags(source, tmp_path):
+def test_nvcc_denormal_switch_is_dropped_from_the_device_flags(source, tmp_path, caplog):
     # sglang's kernel specs name nvcc's --ftz=false (rope.py, deep_select.py). The DTK
     # driver stops on it ("dcc: error: unsupported option '--ftz=false'", the
     # sgl_kernel_jit_bf16_rope_scale_store build in the 1.0.0 image) and keeps
@@ -724,12 +724,19 @@ def test_nvcc_denormal_switch_is_dropped_from_the_device_flags(source, tmp_path)
     bundle, _ = bridge.prepare(root, tmp_path / "cache")
     resolver, loader, captured = _functions(root, tree)
     bridge.bind(resolver, loader, root, bundle)
+    caplog.clear()
     with pytest.raises(_SpecCaptured):
         loader("ftz", extra_cuda_cflags=["--ftz=false", "-O3", "--ftz=true"])
     assert captured[-1].cuda_cflags == ("-O3", "--ftz=true")
+    # Each build that names the switch says so; a build that does not name it is silent.
+    reported = [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"]
+    assert reported == [
+        "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: ['--ftz=false']"
+    ]
     with pytest.raises(_SpecCaptured):
         loader("plain", extra_cuda_cflags=["-O3"])
     assert captured[-1].cuda_cflags == ("-O3",)
+    assert [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"] == reported
 
 
 def test_preflight_failure_leaves_both_entries_unmodified(source, tmp_path):

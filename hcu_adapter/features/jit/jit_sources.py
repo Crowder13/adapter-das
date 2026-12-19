@@ -298,7 +298,7 @@ def bind(resolver, loader, source_root, bundle):
             kept = tuple(flag for flag in fields["cuda_cflags"] if flag not in _NVCC_KEEP_DENORMALS)
             if len(kept) != len(fields["cuda_cflags"]):
                 LOG.warning(
-                    "jit: dropping the nvcc denormal switch the DTK driver rejects: %s",
+                    "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: %s",
                     sorted(set(fields["cuda_cflags"]) - set(kept)),
                 )
             fields["cuda_cflags"] = kept
