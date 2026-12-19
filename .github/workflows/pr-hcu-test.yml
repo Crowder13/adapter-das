@@ -350,6 +350,13 @@ jobs:
           python3 -c "import torch; print('torch', torch.__version__, 'devices', torch.cuda.device_count())"
           ls -d /sglang-v0522 /root/sglang-v0522-src /sglang-v0521 /root/sglang-v0521-src 2>/dev/null || true
 
+      - name: Install sglang-runtime packages the image lacks
+        # 新上游 tag 带进来的运行时依赖，基线镜像重打之前由这一步补齐：上游 v1.0.1 起
+        # sglang.srt.utils.common import meteorjson，镜像里没有；2026-12-19 nightly 上游树一上
+        # PYTHONPATH 就倒——L1.5 kernels 段 133 个 error，L2 三个模型全部起不来。只装
+        # sglang-runtime extra 里缺的包；已装的钉成约束，版本不动。
+        run: HCU_ADAPTER_HOST=none python3 tools/ci_runtime_deps.py
+
       # R-17 三绑定（docs/ci.md）：PR 的 l1 与 nightly 的 l15 用同一个上游树锚点。
       # 镜像内有预置树就用镜像（source=image）；没有才 clone（source=clone）。
       # SHA 不一致时 clone 来源直接失败（tag 被移动/镜像仓库不同步），
