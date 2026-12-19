@@ -174,7 +174,7 @@ def install() -> bool:
         existing is not None
         and getattr(existing, "dtk_deepgemm", None) is not _dtk
     ):
-        log.warning(
+        log.info(
             "HCU adapter: deep_gemm already loaded by another provider; "
             "leaving it unchanged"
         )
