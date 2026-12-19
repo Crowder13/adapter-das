@@ -225,7 +225,10 @@ def test_padding_policy_preserves_non_hcu_platform(monkeypatch, architecture):
     assert envs.VLLM_MOE_SKIP_PADDING
 
 
-@pytest.mark.parametrize("size,experts,hidden,width", [(2, 128, 2048, 768), (8, 256, 3072, 1536)])
+@pytest.mark.parametrize(
+    "size,experts,hidden,width",
+    [(2, 128, 2048, 768), (2, 256, 2048, 512), (8, 256, 3072, 1536)],
+)
 def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, width):
     parallel = replace(
         FusedMoEParallelConfig.make_no_parallel(), use_ep=True, ep_size=size,
@@ -244,6 +247,7 @@ def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, widt
 
     monkeypatch.setattr(bridge, "_raw_layout_support", record_layout)
     assert provider.supports_config(moe) == (True, None)
+    assert calls[0][3:7] == (experts // size, hidden, width, 8)
     assert calls[0][-1] == experts + 1
     assert not HcuUnquantizedAiterCompatibility("gfx938").supports_config(moe)[0]
     for change in (dict(in_dtype=torch.float16), dict(moe_backend="auto"),
@@ -254,6 +258,7 @@ def test_bw1000_ep_contract(monkeypatch, ep4_method, size, experts, hidden, widt
                    dict(dp_size=2), dict(all2all_backend="passthrough")):
         other = replace(parallel, **change)
         assert not provider.requires_expert_mask(experts, hidden, width, 8, other)
+    assert not provider.requires_expert_mask(experts, hidden, width + 128, 8, parallel)
     assert len(calls) == 1
 
 

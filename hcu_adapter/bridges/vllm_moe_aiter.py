@@ -168,6 +168,7 @@ class HcuUnquantizedAiterCompatibility:
                 parallel.use_ep
                 and (parallel.ep_size, num_experts, hidden_size, intermediate_size) in (
                     (2, 128, 2048, 768),
+                    (2, 256, 2048, 512),
                     (8, 256, 3072, 1536),
                 )
                 and topk == 8
