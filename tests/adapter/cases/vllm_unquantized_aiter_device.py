@@ -28,15 +28,21 @@ def test_raw_experts_eager_and_changed_input_graph(
 @pytest.mark.skipif(
     torch.version.hip is None or not torch.cuda.is_available(), reason="requires HCU"
 )
-@pytest.mark.parametrize("ep_rank", (0, 1))
+@pytest.mark.parametrize("size,geometry", (
+    (2, (256, 2048, 512, 8)),
+    (8, (256, 3072, 1024, 8)),
+    (8, (128, 4096, 1536, 8)),
+    (8, (512, 2560, 640, 10)),
+))
 @torch.inference_mode()
-def test_bw1000_ep2_qwen35_changed_input_graph(monkeypatch, ep_rank):
+def test_bw1000_ep_changed_input_graph(monkeypatch, size, geometry):
     if torch.cuda.get_device_properties(0).gcnArchName.split(":")[0] != "gfx936":
         pytest.skip("requires BW1000")
-    _check_experts(monkeypatch, torch.bfloat16, "SILU", (256, 2048, 512, 8), ep_rank)
+    for rank in range(size):
+        _check_experts(monkeypatch, torch.bfloat16, "SILU", geometry, size, rank)
 
 
-def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_rank=None):
+def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_size=1, ep_rank=0):
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.config import (
         FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -56,17 +62,17 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_rank=None):
     activation = getattr(MoEActivation, activation_name)
     parallel = FusedMoEParallelConfig.make_no_parallel()
     local_experts, mapping, mask = experts, None, None
-    if ep_rank is not None:
+    if ep_size > 1:
         from vllm.model_executor.layers.fused_moe.expert_map_manager import (
             determine_expert_map,
         )
         from hcu_adapter.bridges.vllm_moe_aiter import install_ipc_method
 
         install_ipc_method()
-        parallel = replace(parallel, use_ep=True, ep_size=2, ep_rank=ep_rank,
+        parallel = replace(parallel, use_ep=True, ep_size=ep_size, ep_rank=ep_rank,
                            all2all_backend="allgather_reducescatter")
         local_experts, mapping, mask = determine_expert_map(
-            2, ep_rank, experts, return_expert_mask=True,
+            ep_size, ep_rank, experts, return_expert_mask=True,
         )
         mask = mask.cuda()
     config = FusedMoEConfig(
@@ -104,6 +110,9 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_rank=None):
             logits = torch.randn(rows, experts, device="cuda")
             if wave == 1:  # No local hits: replay must clear the previous output.
                 logits[:, mask[:-1].bool()] = -torch.inf
+            else:
+                # Keep at least one local route even for small EP8 batches.
+                logits[:, ep_rank * local_experts + wave] = 5.0
             scores, indices = logits.softmax(-1).topk(topk)
             ids.copy_(indices)
             weights.copy_(scores / scores.sum(-1, keepdim=True))
@@ -160,7 +169,7 @@ def _check_experts(monkeypatch, dtype, activation_name, geometry, ep_rank=None):
         graph.replay()
         torch.cuda.synchronize()
         observed = out.clone()
-        check(expected, empty=ep_rank is not None and wave == 1)
+        check(expected, empty=ep_size > 1 and wave == 1)
         run()
         torch.cuda.synchronize()
         torch.testing.assert_close(out, observed, atol=0, rtol=0)

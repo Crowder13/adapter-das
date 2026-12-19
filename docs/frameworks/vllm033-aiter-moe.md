@@ -26,12 +26,22 @@ top-8 routing with (experts, hidden, intermediate) of (128, 4096, 1536) or
 das_hcu_aiter_ep4 method. Without either, explicit AITER reports the
 missing expert_mask and auto continues backend selection. Only the
 paired method admits preprocessed weights for the validated EP4 shapes.
-On gfx936, EP2 also admits (256, 2048, 512) for Qwen3.5/3.6-35B-A3B
-alongside (128, 2048, 768). This requires explicit AITER, BF16 gated SiLU,
-top-8, equal expert partitions, no EPLB, allgather_reducescatter and
-TP/DP/PCP/SP=1 inside the expert group. The model can still use TP2 for
-attention. Core supplies the placement; the vendor sees 128 local experts
-and a 256-entry mask for the new shape, excluding Core's final sentinel.
+
+On gfx936 the EP profiles are exact tuples. Attention may still use TP2 or
+TP8; TP/DP/PCP/SP inside the expert group must all be one. Require explicit
+AITER, BF16 gated SiLU, equal expert partitions, no EPLB and
+`allgather_reducescatter`. Core supplies placement and appends the final
+sentinel. Only the vendor sees a mask without that sentinel.
+
+| EP | Global experts | Local experts | Hidden | Intermediate | Top-k |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 128 | 64 | 2048 | 768 | 8 |
+| 2 | 256 | 128 | 2048 | 512 | 8 |
+| 8 | 256 | 32 | 3072 | 1536 | 8 |
+| 8 | 256 | 32 | 3072 | 1024 | 8 |
+| 8 | 128 | 16 | 4096 | 1536 | 8 |
+| 8 | 512 | 64 | 2560 | 640 | 10 |
+
 See [strict preload](vllm033-strict-preload.md) for IPC activation.
 
 Weights remain canonical raw across postprocessing. Official shuffle(16,16) and
