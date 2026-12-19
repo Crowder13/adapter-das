@@ -315,6 +315,7 @@ sys.path.insert(0, {package_parent!r})
 from hcu_adapter.bridges._sglang import jit_act_vec_width
 {body}
 gate = activation._jit_act_supported
+assert activation.__file__ == {module_file!r}, activation.__file__
 assert getattr(gate, {marker!r}, False), "gate not rebound"
 assert activation.probe() == (True, False, 16), activation.probe()
 from hcu_adapter.infra import registry
@@ -324,19 +325,30 @@ print("OK")
 
 
 def _run_wiring(tmp_path, body):
+    from hcu_adapter.infra import bootstrap
+
     for package in ("sglang", "sglang/srt", "sglang/srt/layers"):
         (tmp_path / package).mkdir(parents=True)
         (tmp_path / package / "__init__.py").write_text("", encoding="utf-8")
-    (tmp_path / "sglang" / "srt" / "layers" / "activation.py").write_text(_FAKE_PACKAGE, encoding="utf-8")
+    module_file = tmp_path / "sglang" / "srt" / "layers" / "activation.py"
+    module_file.write_text(_FAKE_PACKAGE, encoding="utf-8")
     code = _WIRING.format(
-        root=str(_ROOT), package_parent=str(tmp_path),
+        root=str(_ROOT), package_parent=str(tmp_path), module_file=str(module_file),
         marker=jit_act_vec_width._MARKER, target=jit_act_vec_width._TARGET,
         record_key="target",
         body=textwrap.dedent(body),
     )
+    # A child of the GPU lane inherits HCU_ADAPTER_HOST and the active-host
+    # mark: its sitecustomize would install the adapter and import the image's
+    # own sglang, and the `import sglang` below is then that package (L1 run
+    # 50549399226: "gate not rebound" on the 1.0.0 wheel). Hand the child no
+    # host, as test_sglang_cpu_worker does.
+    env = dict(os.environ)
+    for name in (bootstrap.HOST_ENV, bootstrap.ACTIVE_HOST_ENV):
+        env.pop(name, None)
     result = subprocess.run(
         [sys.executable, "-I", "-X", "utf8", "-c", code],
-        cwd=_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=120,
+        cwd=_ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK" in result.stdout
