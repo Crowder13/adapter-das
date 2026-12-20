@@ -236,7 +236,7 @@ def install() -> None:
             logging.getLogger("hcu.adapter").warning(
                 "HCU adapter: CPU-only worker isolation not installed", exc_info=True
             )
-        # runtime bootstrap fixes (TP broadcast, watchdog floor, kv strides, JIT cache, dsa_topk_v2, tvm-ffi alias, JIT progress, JIT act vector width, V41 archs alias) -> hcu_adapter/bridges/sglang_bootstrap_fixes.py
+        # runtime bootstrap fixes (TP broadcast, watchdog floor, kv strides, JIT cache, dsa_topk_v2, tvm-ffi alias, JIT progress, JIT act vector width, moe_align single-CTA selection, V41 archs alias) -> hcu_adapter/bridges/sglang_bootstrap_fixes.py
         _install_bridge("bootstrap_fixes", _he)
 
 

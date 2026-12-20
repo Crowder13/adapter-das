@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""runtime bootstrap fixes (TP broadcast, watchdog floor, kv strides, JIT cache, dsa_topk_v2, tvm-ffi alias, JIT progress, JIT act vector width, V41 archs alias)
+"""runtime bootstrap fixes (TP broadcast, watchdog floor, kv strides, JIT cache, dsa_topk_v2, tvm-ffi alias, JIT progress, JIT act vector width, moe_align single-CTA selection, V41 archs alias)
 
 Extracted verbatim from bridges/sglang.py install() under layout
 governance 2026-11-18; zero logic change. Section notes below as #
@@ -73,6 +73,19 @@ def install(_he=None) -> None:
     except Exception:
         logging.getLogger("hcu.adapter").warning(
             "HCU adapter: JIT act vector-width arch lookup not installed",
+            exc_info=True,
+        )
+    # moe_align single-CTA selection: sglang v1.0.1's runner picks a kernel
+    # the JIT does not compile for ROCm wherever is_cuda() holds. The selection
+    # is rebound the moment kernels/ops/moe/moe_align loads, before the runner
+    # copies it by value; nothing is imported here.
+    try:
+        from hcu_adapter.bridges._sglang import moe_align_single_cta
+
+        moe_align_single_cta.install()
+    except Exception:
+        logging.getLogger("hcu.adapter").warning(
+            "HCU adapter: moe_align single-CTA selection not installed",
             exc_info=True,
         )
     try:

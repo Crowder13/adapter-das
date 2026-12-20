@@ -103,6 +103,7 @@
   "tests/adapter/test_model_load_callbacks.py",
   "tests/adapter/test_model_runner_factory_cpu.py",
   "tests/adapter/test_model_suite_g3.py",
+  "tests/adapter/test_moe_align_single_cta.py",
   "tests/adapter/test_moe_c_w4a16.py",
   "tests/adapter/test_moe_dualstream_gate.py",
   "tests/adapter/test_moe_topk_order.py",
