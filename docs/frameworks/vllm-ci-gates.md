@@ -96,3 +96,45 @@ G3 仅是 smoke 锚点，不代表 HumanEval、GPQA 或完整精度验收。Grap
 CPU 回归验证控制器、HTTP 替身和进程生命周期。设备算子、模型准确率及性能的通过证据须来自相应硬件运行。
 
 Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 router 预热仅凭 SM capability 和 CUTLASS 可导入就进入 CUDA-only JIT，而正常 GateLinear 前向已经要求 CUDA 后端。Adapter 在已核对的 v0.33 HCU 接口上修正该 kernel 的 `is_available()`，保留函数对象与已缓存别名；其他预热、通用 capability、共享 vendor cache 及 ROCm/Triton 前向不变。未知或已修复的 Core 接口保留原实现。这不是通过安装 quack 或关闭整个预热来跳过问题。
+
+## 可选的单卡与双卡验收
+
+在 `HCU MR CI (K8s)` 选择 workflow_dispatch 的对应 lane，可指定 PR 编号。
+由公共 build 生成配套 wheel，验证任务按 build 输出的提交和 Git 树检出，
+复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
+双卡通信在四卡池显式使用 0,1，模型就绪和小模型观察各申请单卡。
+这些扩展任务只由手动入口选择，常规标签和 SGLang 车道保持原有测试范围。
+
+也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器
+实际预留的物理卡号，输出目录必须是新目录。执行前检查设备，禁止自动换卡。
+各任务只读取本地资源，结果与日志保存到本次输出目录。已安装的 native wheel
+须与待测 checkout 配套，Python 源码从当前 checkout 导入。
+
+| suite | 所需设备 | 验收内容 |
+| --- | --- | --- |
+| `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。 |
+| `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
+| `vllm-observe` | 单卡 | 对本地模型执行 L2 四门，追加固定算术题、交替后缀的长短请求和可选 GSM8K。默认使用 q25-05b，模型 ID 由 HCU_VLLM_MODEL_ID 选择。 |
+
+```bash
+HCU_GPU_IDS=0,1 OUTPUT_DIR=results/comm-1 bash ci/vllm_extended.sh vllm-comm
+HCU_GPU_IDS=0 OUTPUT_DIR=results/engine-1 bash ci/vllm_extended.sh vllm-readiness
+HCU_GPU_IDS=0 OUTPUT_DIR=results/base bash ci/vllm_extended.sh vllm-observe
+HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
+  bash ci/vllm_extended.sh vllm-observe
+```
+
+### 观察值与升级对比
+
+可将 HCU_VLLM_GSM8K_JSONL 指向本地 GSM8K main/test JSONL。沿用
+`tests/bench/gsm8k_eval.py` 的前 100 题、原始文本提示、16 路客户端并发、
+温度 0 和 512 输出 token 上限，使用 vLLM 的 completions 接口。截断计错并单列，
+同时报告无法提取答案的数量、错题索引和题目指纹。两次比较须采用相同题集。
+
+HCU_VLLM_BASELINE 对应上一次输出根目录。升级前后应固定设备、权重版本、
+运行参数和负载；控制器检查模型 ID、路径、config 指纹、设备号和题集，
+不校验完整权重内容。长短请求各预热一次、测六次，记录实际 token 数与端到端
+墙钟中位数，长度变化时不计算延迟比值。重复前缀可能命中缓存。该指标不代表
+TTFT、TPOT 或并发吞吐。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
+分数和耗时只留档，不对常规 PR 设阈值。随机权重只检查启动、捕获和生成，
+不证明模型精度、指定算子命中或实际回放次数。
