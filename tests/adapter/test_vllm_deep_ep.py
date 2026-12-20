@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM DeepEP bridge: opt-in gate and dispatch signature translation.
+"""vLLM DeepEP bridge: opt-out gate and dispatch signature translation.
 
 CPU plumbing only — a clean interpreter with a mocked DTK ``deep_ep`` Buffer.
 The translation is the host-agnostic dispatch patch shared with sglang; this
@@ -62,26 +62,34 @@ assert Buffer.low_latency_dispatch is upstream
 """)
 
 
-def test_optout_disabled():
-    # Explicit =0 disables the bridge even when the DTK wheel is present.
-    _run(r"""
-import sys
-from hcu_adapter.bridges import vllm_deep_ep
-assert vllm_deep_ep.install() is False
-assert "deep_ep" not in sys.modules
-""", extra_env={"HCU_DEEPEP_BRIDGE": "0"})
-
-
-def test_default_enabled_applies_patch():
-    # HCU_DEEPEP_BRIDGE registry default is 1: with a DTK wheel present the
-    # host-agnostic dispatch patch is applied without any explicit env.
-    _run(r"""
-import sys, types, torch, inspect
+_DTK_WHEEL = r"""
+import sys, types, inspect
 class Buffer:
     def low_latency_dispatch(self, x, topk_idx, topk_weight, num_max, num_experts, quant_type=1, **kw):
         return (None, None), None, None, None, None
 m = types.ModuleType("deep_ep"); m.Buffer = Buffer
 sys.modules["deep_ep"] = m
+"""
+
+
+def test_optout_disabled():
+    _run(r"""
+import sys
+from hcu_adapter.bridges import vllm_deep_ep
+assert vllm_deep_ep.install() is False
+assert "deep_ep" not in sys.modules
+""" + _DTK_WHEEL + r"""
+original = Buffer.low_latency_dispatch
+assert vllm_deep_ep.install() is False
+assert sys.modules["deep_ep"] is m
+assert Buffer.low_latency_dispatch is original
+assert not hasattr(original, "_hcu_accepts_quant_type")
+""", extra_env={"HCU_DEEPEP_BRIDGE": "0"})
+
+
+def test_default_enabled_applies_patch():
+    _run(_DTK_WHEEL + r"""
+import torch
 native_signature = inspect.signature(Buffer.low_latency_dispatch)
 from hcu_adapter.bridges import vllm_deep_ep
 assert vllm_deep_ep.install() is True
