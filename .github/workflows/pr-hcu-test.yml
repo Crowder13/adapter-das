@@ -204,8 +204,11 @@ jobs:
     # L0 刻意零依赖（docs/ci.md 设计取舍），用不到卡和镜像，放云端 runner
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      source_commit: ${{ steps.checkout.outputs.commit }}
     steps:
       - name: Checkout PR merge ref
+        id: checkout
         uses: actions/checkout@v4
         with:
           # 与 vllm-l15 验证 job 检出同一个提交：直接取 GitHub 的 PR test-merge ref，
@@ -526,8 +529,10 @@ jobs:
         env:
           BUILT_TREE: ${{ needs.build.outputs.source_tree }}
           BUILT_COMMIT: ${{ needs.build.outputs.source_commit }}
+          L0_COMMIT: ${{ needs.l0.outputs.source_commit }}
         run: |
           set -euo pipefail
+          [[ "$L0_COMMIT" == "$BUILT_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
           [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$BUILT_COMMIT" ]]
           [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse 'HEAD^{tree}')" == "$BUILT_TREE" ]]
 
@@ -641,6 +646,7 @@ jobs:
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
       source-commit: ${{ needs.build.outputs.source_commit }}
+      l0-commit: ${{ needs.l0.outputs.source_commit }}
       pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}
 
@@ -658,5 +664,6 @@ jobs:
       wheel-dir: ${{ needs.build.outputs.wheel_dir }}
       source-tree: ${{ needs.build.outputs.source_tree }}
       source-commit: ${{ needs.build.outputs.source_commit }}
+      l0-commit: ${{ needs.l0.outputs.source_commit }}
       pip-index-url: ${{ inputs.pip_index_url || vars.PIP_INDEX_URL }}
       pip-trusted-host: ${{ inputs.pip_trusted_host || vars.PIP_TRUSTED_HOST }}

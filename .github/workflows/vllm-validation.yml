@@ -21,6 +21,9 @@ on:
       source-commit:
         type: string
         default: ''
+      l0-commit:
+        type: string
+        default: ''
       models:
         type: string
         default: 'q25-05b q3-32b q3-30b-a3b'
@@ -78,8 +81,10 @@ jobs:
           SOURCE_TREE: ${{ inputs.source-tree }}
           SUITE: ${{ inputs.suite }}
           SOURCE_COMMIT: ${{ inputs.source-commit }}
+          L0_COMMIT: ${{ inputs.l0-commit }}
         run: |
-          if [[ "$SUITE" == vllm-* ]]; then
+          if [[ "$SUITE" == vllm-* || -n "$WHEEL_DIR$SOURCE_TREE$SOURCE_COMMIT$L0_COMMIT" ]]; then
+            [[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]] || { echo "L0/build commit mismatch"; exit 1; }
             [[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE" && -n "$SOURCE_COMMIT" ]] || exit 1
             [[ "$(git -c safe.directory="$GITHUB_WORKSPACE" rev-parse HEAD)" == "$SOURCE_COMMIT" ]] || exit 1
           fi
