@@ -295,6 +295,31 @@ def _mega_seams(s, monkeypatch):
     return aiter_runtime, ops
 
 
+@pytest.mark.parametrize('arch,enabled,ready', [
+    ('gfx936', True, False), ('gfx938', True, True), ('gfx936', False, True),
+])
+def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arch, enabled, ready):
+    from hcu_adapter.kernels.mhc_aiter import MhcAiterProvider
+
+    _mega_seams(seams, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+    provider = MhcAiterProvider(project=object(), post=object(), big_fuse=object(),
+                                tilelang_enabled=enabled, tilelang_pre=object() if enabled else None)
+    monkeypatch.setattr(seams.m, '_load_aiter_provider', lambda: provider)
+    assert seams.m.install()
+    active = seams.m._publication.provider
+    assert active.tilelang_enabled is enabled
+    assert active.stage2_ready is ready
+    assert active.post is provider.post
+    assert active.fingerprint()['tilelang_pre'] is (enabled and ready)
+    if not ready:
+        assert active.tilelang_pre is None
+        assert provider.tilelang_pre is not None
+    else:
+        assert active is provider
+
+
 def test_mega_default_keeps_delayed_fusion_without_vendor_import(seams, monkeypatch):
     s = seams
     aiter_runtime, ops = _mega_seams(s, monkeypatch)

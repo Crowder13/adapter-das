@@ -670,6 +670,13 @@ def install() -> bool:
                 mega_provider, import_module('torch').ops.vllm.hc_collapse_triton)
         if aiter_mode:
             provider = _load_aiter_provider()
+            if (detected.architecture == 'gfx936' and provider.tilelang_enabled
+                    and provider.tilelang_pre is not None):
+                # TileLang stage 2 emits packed BF16 conversion instructions
+                # unavailable on gfx936. Keep the policy enabled so a missing
+                # stage selects official Torch pre/delayed, never legacy big_fuse.
+                provider = replace(provider, tilelang_pre=None)
+                LOG.info('mHC on gfx936 uses official Torch pre/delayed instead of TileLang')
             split_k = selected_split_k(mode)
         else:
             provider = None
