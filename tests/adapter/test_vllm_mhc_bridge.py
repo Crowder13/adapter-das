@@ -12,6 +12,7 @@ import os
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -337,6 +338,72 @@ def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arc
         assert provider.tilelang_pre is not None
     else:
         assert active is provider
+
+
+def _head_seams(s, monkeypatch, arch='gfx936', mode='aiter', tilelang=True):
+    _, ops = _mega_seams(s, monkeypatch)
+    monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
+    monkeypatch.setenv('HCU_VLLM_MHC_IMPL', mode)
+    monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
+
+    class Head(s.mhc.MHCPostOp):
+        def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
+            raise AssertionError('unexpected TileLang call')
+
+    s.mhc.HCHeadOp = Head
+    s.mhc.HAS_TILELANG_MHC = tilelang
+    ops.hc_head_triton = Mock()
+    return Head, ops
+
+
+@pytest.mark.parametrize('mode', ['torch', 'aiter'])
+def test_gfx936_head_uses_core_triton_and_preserves_outer_shape(seams, monkeypatch, mode):
+    s = seams
+    head, ops = _head_seams(s, monkeypatch, mode=mode)
+    s.m.torch.bfloat16 = object()
+    s.m.torch.empty = Mock()
+    x = Mock(shape=(2, 3, 4, 4096), device='hcu')
+    flat = x.view.return_value
+    flat.shape = (6, 4, 4096)
+    assert s.m.install()
+    assert s.mhc.HAS_TILELANG_MHC
+    assert (s.mhc.MHCPostOp in s.selection) == (mode == 'aiter')
+    assert head in s.selection
+    result = head().forward_hip(x, 'fn', 'scale', 'base', 1e-6, 1e-5)
+    x.view.assert_called_once_with(-1, 4, 4096)
+    s.m.torch.empty.assert_called_once_with(6, 4096, dtype=s.m.torch.bfloat16, device='hcu')
+    out = s.m.torch.empty.return_value
+    ops.hc_head_triton.assert_called_once_with(flat, 'fn', 'scale', 'base', out, 4096, 1e-6, 1e-5, 4)
+    out.view.assert_called_once_with(2, 3, 4096)
+    assert result is out.view.return_value
+    s.m.require_healthy()
+    del s.selection[head]
+    with pytest.raises(s.m.MhcCompatibilityError, match='constructor selection changed'):
+        s.m.require_healthy()
+
+
+@pytest.mark.parametrize('arch,mode,tilelang', [
+    ('gfx938', 'aiter', True), ('gfx936', 'stock', True), ('gfx936', 'torch', False),
+])
+def test_head_preserves_other_routes(seams, monkeypatch, arch, mode, tilelang):
+    head, ops = _head_seams(seams, monkeypatch, arch, mode, tilelang)
+    del ops.hc_head_triton
+    assert seams.m.install() is (mode != 'stock')
+    assert head not in seams.selection
+
+
+@pytest.mark.parametrize('failure', ['missing', 'abi', 'owner'])
+def test_head_checks_before_publication(seams, monkeypatch, failure):
+    head, ops = _head_seams(seams, monkeypatch)
+    if failure == 'missing':
+        del ops.hc_head_triton
+    elif failure == 'abi':
+        head.forward_hip = lambda self: None
+    else:
+        seams.selection[head] = type('ExistingHead', (head,), {})
+    with pytest.raises(seams.m.MhcCompatibilityError):
+        seams.m.install()
+    assert not seams.calls and not seams.records and not seams.envs.environment_variables
 
 
 def test_mega_default_keeps_delayed_fusion_without_vendor_import(seams, monkeypatch):
