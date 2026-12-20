@@ -113,7 +113,7 @@ PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 
 
 | suite | 所需设备 | 验收内容 |
 | --- | --- | --- |
-| `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。 |
+| `vllm-comm` | 同节点两卡 | 两个总控值各启动一次 torchrun。AllGather 和 AllReduce 执行 eager 与三次变输入回放。显式 DeepEP LL 在两个设置下都需要 ABI 桥，检查 8 行与 3 行输入的专家计数和 BF16/FP8 回传。各 rank 使用固定种子生成逐行、逐通道变化的正负一输入。两路专家分别返回 x 和 −x，按 0.75 和 0.25 加权后应为 0.5x。 |
 | `vllm-readiness` | 单卡 | 离线构造 Qwen3、Qwen3 MoE、DeepSeek V3 MLA、Qwen3 Next 纯 GDN 层与混合层。每个配置在独立进程分别启动 eager 和 FULL_DECODE_ONLY，校验捕获计数、单请求和混合长度双请求生成、模式间 token 一致性。 |
 | `vllm-observe` | 单卡 | 对本地模型执行 L2 四门，追加固定算术题、交替后缀的长短请求和可选 GSM8K。默认使用 q25-05b，模型 ID 由 HCU_VLLM_MODEL_ID 选择。 |
 
@@ -130,12 +130,14 @@ HCU_GPU_IDS=0 HCU_VLLM_BASELINE=results/base OUTPUT_DIR=results/candidate \
 可将 HCU_VLLM_GSM8K_JSONL 指向本地 GSM8K main/test JSONL。沿用
 `tests/bench/gsm8k_eval.py` 的前 100 题、原始文本提示、16 路客户端并发、
 温度 0 和 512 输出 token 上限，使用 vLLM 的 completions 接口。截断计错并单列，
-同时报告无法提取答案的数量、错题索引和题目指纹。两次比较须采用相同题集。
+同时报告无法提取答案的数量、错题索引和题目指纹。缺少 `####` 时按最后一个数字提取，支持千分位。
+比较时两侧应同时提供或同时省略 GSM8K。若提供，要求题集相同，100 条逐题状态与计数、错题索引一致。
 
 HCU_VLLM_BASELINE 对应上一次输出根目录。升级前后应固定设备、权重版本、
 运行参数和负载；控制器检查模型 ID、路径、config 指纹、设备号和题集，
 不校验完整权重内容。长短请求各预热一次、测六次，记录实际 token 数与端到端
 墙钟中位数，长度变化时不计算延迟比值。重复前缀可能命中缓存。该指标不代表
-TTFT、TPOT 或并发吞吐。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
+TTFT、TPOT 或并发吞吐。比较前会检查两侧 L2 结果、观察错误、8 个算术答案、长短各 6 条采样及中位数。
+即使 L2 通过，带有 `observation_error` 的记录也不能用作基线。参考文件缺失、结果不完整或对照条件错误均使可选任务失败。
 分数和耗时只留档，不对常规 PR 设阈值。随机权重只检查启动、捕获和生成，
 不证明模型精度、指定算子命中或实际回放次数。

@@ -197,14 +197,17 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                             return response["choices"][0]
 
                         result["observation"]["gsm8k"] = vllm_observation.gsm8k(gsm8k, complete)
-                    if baseline is not None:
-                        previous = json.loads((baseline / case["id"] / "result.json").read_text())
-                        result["comparison"] = vllm_observation.compare(previous, result)
                 except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
                     result["observation_error"] = str(exc)
             if server.process.poll() is not None:
                 raise SuiteError("server exited before validation finished")
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"
+        if observe and baseline is not None and "observation_error" not in result:
+            try:
+                previous = json.loads((baseline / case["id"] / "result.json").read_text())
+                result["comparison"] = vllm_observation.compare(previous, result)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                result["observation_error"] = str(exc)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc)
     finally:

@@ -3,8 +3,10 @@
 """CPU coverage for optional HCU jobs. No GPU or framework import."""
 
 from copy import deepcopy
+from itertools import count
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -58,10 +60,15 @@ def test_observation_uses_lengths_and_fixed_question_set():
     for rows in observation["samples"].values():
         assert len(rows) == 6 and all(row["correct"] for row in rows)
     observation["median_ms"] = dict(short=20, long=30)
+    for key, rows in observation["samples"].items():
+        for row in rows:
+            row["ms"] = observation["median_ms"][key]
     base = dict(id="q25", model_config_sha256="abc", model_path="/model",
                 devices=[0], observation=observation, verdict="PASS")
     new = deepcopy(base)
     new["observation"]["median_ms"]["short"] = 10
+    for row in new["observation"]["samples"]["short"]:
+        row["ms"] = 10
     new["observation"]["samples"]["long"][0]["completion_tokens"] += 1
     new["observation"]["answers"][1] = "wrong"
     new["observation"]["correct"] -= 1
@@ -127,3 +134,92 @@ def test_observation_failure_is_visible_even_when_l2_passes(tmp_path, monkeypatc
     assert summary["verdict"] == "FAIL"
     assert summary["observations"] == {"q25-05b": "FAIL"}
     assert summary["items"] == {"q25-05b": "PASS"}
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("rows", [3, 8])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_deepep_roundtrip_rejects_permutations_and_wrong_weights(rank, rows, fp8):
+    import torch
+    from tools import vllm_comm as comm
+
+    class Buffer:
+        fault = None
+
+        def low_latency_dispatch(self, x, ids, capacity, experts, **kwargs):
+            assert kwargs["use_fp8"] == fp8
+            assert ids.tolist() == [[i, i + 8] for i in range(rows)]
+            counts = torch.tensor([2] * rows + [0] * (8 - rows))
+            payload = (x.clone(), torch.ones(rows, 32)) if fp8 else x.clone()
+            return payload, counts, None, None, lambda: None
+
+        def low_latency_combine(self, rx, ids, weights, handle, *, out, **kwargs):
+            # Simulate both destinations from the local expert's signed result.
+            first = rx if rank == 0 else -rx
+            if self.fault == "weights":
+                weights = weights.flip(1)
+            out.copy_(first * weights[:, :1] - first * weights[:, 1:])
+            if self.fault == "rows":
+                out.copy_(out.flip(0))
+            if self.fault == "channels":
+                out.copy_(out.flip(1))
+            if self.fault == "rank":
+                out.copy_(comm._probe_tokens(1 - rank, rows, 4096, "cpu") * 0.5)
+            return out, None, lambda: None
+
+    buf = Buffer()
+    x = comm._probe_tokens(rank, rows, 4096, "cpu")
+    assert comm._roundtrip_case(buf, x, rank, 64, 16, fp8) == 0
+    for fault in ("rows", "channels", "rank", "weights"):
+        buf.fault = fault
+        with pytest.raises(AssertionError):
+            comm._roundtrip_case(buf, x, rank, 64, 16, fp8)
+
+
+@pytest.fixture
+def observation_record(monkeypatch):
+    # A no-op mock can complete within one clock tick on Windows.
+    ticks = count(step=0.025)
+    monkeypatch.setattr(obs, "time", SimpleNamespace(monotonic=ticks.__next__))
+    return dict(id="q25", model_config_sha256="abc", model_path="/model",
+                devices=[0], verdict="PASS", observation=obs.observe(
+                    lambda _: ("42", {"prompt_tokens": 3000, "completion_tokens": 1})))
+
+
+def test_observation_rejects_partial_records_on_either_side(observation_record):
+    record = observation_record
+    assert obs.compare(record, record)["latency_ratio"] == {"short": 1, "long": 1}
+    for mutate in (
+        lambda r: r.update(observation_error="missing dataset"),
+        lambda r: r["observation"]["answers"].clear(),
+        lambda r: r["observation"]["samples"]["short"].pop(),
+        lambda r: r["observation"]["samples"]["long"].pop(),
+        lambda r: r["observation"]["samples"]["long"][0].pop("ms"),
+        lambda r: r["observation"]["median_ms"].update(short=float("nan")),
+    ):
+        bad = deepcopy(record)
+        mutate(bad)
+        for args in ((bad, record), (record, bad)):
+            with pytest.raises(ValueError):
+                obs.compare(*args)
+
+
+def test_gsm8k_comparison_requires_complete_paired_results(tmp_path, observation_record):
+    path = tmp_path / "gsm8k.jsonl"
+    path.write_text((json.dumps({"question": "cost?", "answer": "#### -1,234.50"}) + "\n") * 100)
+    gsm = obs.gsm8k(path, lambda _: {"text": "total = -1,234.50.", "finish_reason": "stop"})
+    assert gsm["correct"] == 100
+    base = observation_record
+    full = deepcopy(base)
+    full["observation"]["gsm8k"] = gsm
+    assert obs.compare(full, full)["gsm8k_delta"] == 0
+    for args in ((base, full), (full, base)):
+        with pytest.raises(ValueError, match="GSM8K"):
+            obs.compare(*args)
+    for change in (dict(total=99), dict(statuses=gsm["statuses"][:-1]),
+                   dict(misses=[1]), dict(correct=99), dict(unparsed=1)):
+        bad = deepcopy(full)
+        bad["observation"]["gsm8k"].update(change)
+        for args in ((bad, full), (full, bad)):
+            with pytest.raises(ValueError, match="GSM8K"):
+                obs.compare(*args)

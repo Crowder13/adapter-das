@@ -43,9 +43,52 @@ def collectives(group, rank):
         check(i)
 
 
+def _probe_tokens(rank, rows, hidden, device):
+    import torch
+
+    # Distinct signatures for each rank, row and channel. Every 128-channel
+    # quantization group has the same nonzero absolute maximum.
+    rng = torch.Generator(device="cpu").manual_seed(390 + rank)
+    bits = torch.randint(2, (rows, hidden), generator=rng, device="cpu")
+    return (bits * 2 - 1).to(device=device, dtype=torch.bfloat16)
+
+
+def _roundtrip_case(buffer, x, rank, capacity, experts, fp8):
+    import torch
+
+    rows = len(x)
+    local = experts // 2
+    ids = torch.arange(rows, device=x.device)[:, None] + torch.tensor([[0, local]], device=x.device)
+    # The bridge consumes this caller-local name just as it does in Core.
+    topk_weights = torch.tensor([[0.75, 0.25]], device=x.device, dtype=torch.float32).repeat(rows, 1)
+    rx, counts, handle, _, hook = buffer.low_latency_dispatch(
+        x, ids, capacity, experts, use_fp8=fp8, round_scale=False,
+        use_ue8m0=False, async_finish=False, return_recv_hook=True)
+    hook()
+    if fp8:
+        q, scale = rx
+        rx = (q.float() * scale.repeat_interleave(128, -1)).bfloat16()
+    # Expert i on rank 0 returns +x, expert i+local on rank 1 returns -x.
+    # Swapping routes or ignoring weights now changes the expected result.
+    if rank == 1:
+        rx = -rx
+    out = torch.empty_like(x)
+    _, _, hook = buffer.low_latency_combine(
+        rx, ids, topk_weights, handle, async_finish=False, zero_copy=False,
+        return_recv_hook=True, out=out)
+    hook()
+    if x.is_cuda:
+        torch.cuda.synchronize()
+    expected_counts = [2] * rows + [0] * (local - rows)
+    if counts.tolist() != expected_counts:
+        raise RuntimeError(f"invalid expert counts {counts.tolist()} != {expected_counts}")
+    expected = x * 0.5  # 0.75 * x + 0.25 * (-x), independent of dispatch metadata
+    torch.testing.assert_close(out, expected, rtol=0.05 if fp8 else 0, atol=0)
+    return (expected - out).abs().max().item()
+
+
 def deep_ep_roundtrip(rank):
     import deep_ep
-    import torch
     import torch.distributed as dist
     from hcu_adapter.bridges import vllm_deep_ep
 
@@ -63,29 +106,10 @@ def deep_ep_roundtrip(rank):
             buffer.clean_low_latency_buffer(capacity, hidden, experts,
                                             quant_group_size=128 if fp8 else 0, num_topk=2)
             for rows in (8, 3):
-                x = torch.full((rows, hidden), rank + 1., device="cuda", dtype=torch.bfloat16)
-                ids = torch.arange(rows, device="cuda")[:, None] + torch.tensor([[0, 8]], device="cuda")
-                # The bridge consumes this caller-local name just as it does in Core.
-                topk_weights = torch.full((rows, 2), 0.5, device="cuda", dtype=torch.float32)
+                x = _probe_tokens(rank, rows, hidden, "cuda")
                 dist.barrier()
-                rx, counts, handle, _, hook = buffer.low_latency_dispatch(
-                    x, ids, capacity, experts, use_fp8=fp8, round_scale=False,
-                    use_ue8m0=False, async_finish=False, return_recv_hook=True)
-                hook()
-                if fp8:
-                    q, scale = rx
-                    rx = (q.float() * scale.repeat_interleave(128, -1)).bfloat16()
-                out = torch.empty_like(x)
-                _, _, hook = buffer.low_latency_combine(
-                    rx, ids, topk_weights, handle, async_finish=False, zero_copy=False,
-                    return_recv_hook=True, out=out)
-                hook()
-                torch.cuda.synchronize()
-                expected = [2] * rows + [0] * (8 - rows)
-                if counts.tolist() != expected:
-                    raise RuntimeError(f"invalid expert counts {counts.tolist()} != {expected}")
-                torch.testing.assert_close(out, x, rtol=0.05 if fp8 else 0, atol=0)
-                errors[f"{'fp8' if fp8 else 'bf16'}-{rows}"] = (x - out).abs().max().item()
+                errors[f"{'fp8' if fp8 else 'bf16'}-{rows}"] = _roundtrip_case(
+                    buffer, x, rank, capacity, experts, fp8)
                 dist.barrier()
     finally:
         buffer.destroy()
