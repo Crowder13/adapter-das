@@ -164,16 +164,82 @@ def test_deepep_roundtrip_rejects_permutations_and_wrong_weights(rank, rows, fp8
             if self.fault == "channels":
                 out.copy_(out.flip(1))
             if self.fault == "rank":
-                out.copy_(comm._probe_tokens(1 - rank, rows, 4096, "cpu") * 0.5)
+                out.copy_(comm._probe_tokens(1 - rank, rows, 4096, "cpu", fp8=fp8) * 0.5)
             return out, None, lambda: None
 
     buf = Buffer()
-    x = comm._probe_tokens(rank, rows, 4096, "cpu")
+    x = comm._probe_tokens(rank, rows, 4096, "cpu", fp8=fp8)
     assert comm._roundtrip_case(buf, x, rank, 64, 16, fp8) == 0
     for fault in ("rows", "channels", "rank", "weights"):
         buf.fault = fault
         with pytest.raises(AssertionError):
             comm._roundtrip_case(buf, x, rank, 64, 16, fp8)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("master", ["0", "1"])
+def test_deepep_reused_buffer_rejects_stale_batches_and_shifted_scales(monkeypatch, rank, master):
+    import sys
+    import torch
+    from tools import vllm_comm as comm
+
+    class Buffer:
+        def __init__(self, *args, **kwargs):
+            self.outputs = {}
+
+        get_low_latency_rdma_size_hint = staticmethod(lambda *args, **kwargs: 1)
+
+        def clean_low_latency_buffer(self, *args, **kwargs):
+            pass
+
+        def destroy(self):
+            pass
+
+        def low_latency_dispatch(self, x, ids, topk_weight, capacity, experts, quant_type=0, **kwargs):
+            rows = len(x)
+            assert topk_weight.tolist() == [[0.75, 0.25]] * rows
+            assert quant_type in (0, 2)
+            payload = x.clone()
+            if quant_type:
+                grouped = x.float().view(rows, -1, 128)
+                dtype = torch.float8_e4m3fnuz
+                scales = grouped.abs().amax(dim=-1) / torch.finfo(dtype).max
+                q = (grouped / scales.unsqueeze(-1)).to(dtype).view_as(x)
+                if fault == "scale":
+                    scales = scales.roll(1, -1)
+                elif fault == "scale4" and rows == 3:
+                    scales = scales.roll(4, -1)
+                payload = (q, scales)
+            counts = torch.tensor([2] * rows + [0] * (8 - rows))
+            return payload, counts, bool(quant_type), None, lambda: None
+
+        def low_latency_combine(self, rx, ids, weights, fp8, *, out, **kwargs):
+            rows = len(rx)
+            first = rx if rank == 0 else -rx
+            out.copy_(first * weights[:, :1] - first * weights[:, 1:])
+            if fault == ("fp8-batch" if fp8 else "bf16-batch") and rows == 3:
+                out.copy_(self.outputs[fp8, 8][:3])
+            if fault == "precision" and fp8:
+                out.copy_(self.outputs[False, rows])
+            self.outputs[fp8, rows] = out.clone()
+            return out, None, lambda: None
+
+    # Keep the real signature bridge, four-case loop and per-run buffer lifetime.
+    probe = comm._probe_tokens
+
+    def cpu_tokens(rank, rows, hidden, device, **kwargs):
+        return probe(rank, rows, hidden, "cpu", **kwargs)
+
+    monkeypatch.setenv("HCU_DEEPEP_BRIDGE", "1")
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", master)
+    monkeypatch.setitem(sys.modules, "deep_ep", SimpleNamespace(Buffer=Buffer))
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(comm, "_probe_tokens", cpu_tokens)
+    fault = None
+    assert comm.deep_ep_roundtrip(rank) == dict.fromkeys(("bf16-8", "bf16-3", "fp8-8", "fp8-3"), 0.)
+    for fault in ("bf16-batch", "fp8-batch", "precision", "scale", "scale4"):
+        with pytest.raises(AssertionError, match="Mismatched elements"):
+            comm.deep_ep_roundtrip(rank)
 
 
 @pytest.fixture

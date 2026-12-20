@@ -43,14 +43,24 @@ def collectives(group, rank):
         check(i)
 
 
-def _probe_tokens(rank, rows, hidden, device):
+def _probe_tokens(rank, rows, hidden, device, *, fp8):
     import torch
 
-    # Distinct signatures for each rank, row and channel. Every 128-channel
-    # quantization group has the same nonzero absolute maximum.
-    rng = torch.Generator(device="cpu").manual_seed(390 + rank)
-    bits = torch.randint(2, (rows, hidden), generator=rng, device="cpu")
-    return (bits * 2 - 1).to(device=device, dtype=torch.bfloat16)
+    # A short batch must not repeat the previous prefix. Give each of the
+    # two ranks and each wire format a separate stream for each row count.
+    seed = 390 + 4 * rows + 2 * int(fp8) + rank
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    groups = hidden // 128
+    signs = torch.randint(2, (rows, groups, 128), generator=rng, device="cpu") * 2 - 1
+
+    # Three base-4 digits distinguish all 32 groups even in the 3-row case.
+    # Rotate levels by row, batch size and rank. Powers of two avoid adding
+    # rounding noise to the FP8 check.
+    row = torch.arange(rows, device="cpu")[:, None]
+    digit = (torch.arange(groups, device="cpu") >> (2 * (row % 3))) % 4
+    levels = torch.tensor([1., 0.5, 0.25, 0.125], device="cpu")
+    amplitude = levels[(digit + row + rows + rank) % 4]
+    return (signs * amplitude.unsqueeze(-1)).reshape(rows, hidden).to(device=device, dtype=torch.bfloat16)
 
 
 def _roundtrip_case(buffer, x, rank, capacity, experts, fp8):
@@ -106,7 +116,7 @@ def deep_ep_roundtrip(rank):
             buffer.clean_low_latency_buffer(capacity, hidden, experts,
                                             quant_group_size=128 if fp8 else 0, num_topk=2)
             for rows in (8, 3):
-                x = _probe_tokens(rank, rows, hidden, "cuda")
+                x = _probe_tokens(rank, rows, hidden, "cuda", fp8=fp8)
                 dist.barrier()
                 errors[f"{'fp8' if fp8 else 'bf16'}-{rows}"] = _roundtrip_case(
                     buffer, x, rank, capacity, experts, fp8)
