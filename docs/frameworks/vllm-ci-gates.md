@@ -16,6 +16,13 @@ xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可�
 
 `tests/manifests/vllm_l15_v033.json` 绑定官方 v0.33.0 commit `4ba787ec9959e566d3b587a796dff07673324da5`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
 
+另加 18 个 observe 节点，覆盖 Dense HND 缓存、MLA 非等长序列与偏移、
+MoE 无效和非本地专家、FP8 分组量化及 Mamba 带 padding 的状态更新。
+其中 MLA、MoE、FP8 三组设置 `check_fallback: true`，分别以未设置总控和
+`VLLM_HCU_USE_CUSTOM_OPS=0` 的新进程运行相同节点，后者单独留存
+`-fallback` 日志和结果。两次各自执行原上游断言，不证明特定 vendor 算子命中。
+共 38 个唯一节点、50 次调用；真卡确认后才能升级为 blocking。
+
 测试、配置及 conftest 有 SHA256 绑定，执行前后均校验；tracked 上游源码修改会被拒绝。上游只提供原始 tests 和 fixtures，运行时仍加载安装版 DTK Core，不把 upstream/vllm 加入模块路径。每组独立进程，记录版本、路径、架构、精确节点、argv、JSON、JUnit 和原始日志。
 
 组件用例直接构造 `VllmConfig`，不会进入服务/Worker 的初始化入口。门禁在 pytest 配置阶段先调用官方 `vllm.plugins.load_general_plugins()`，确保公开插件生命周期早于上游 fixture；初始化错误直接使该组失败，不关闭 Adapter 的健康检查。
