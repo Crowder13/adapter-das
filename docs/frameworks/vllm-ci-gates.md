@@ -24,6 +24,15 @@ HIP_VISIBLE_DEVICES=0 python -m tools.vllm_upstream_gate \
 
 空选择、节点漂移、收集错误、超时、缺失报告、skip/xfail/xpass 均不能是 PASS。collect-only 成功只记 `COLLECTED`。首批组是 observe 候选，只有完成相应硬件验证才能改为 blocking；observe 只改变退出码，不改变 artifact 的失败状态，通知仍展示红色结果。当前没有 skip 白名单。
 
+### 分组 FP8 专家回归
+
+`tests/kernels/test_vllm_grouped_fp8.py` 覆盖有符号输入、非连续 scale、
+空专家及空批次回放，对照 FP32 反量化并检查 padding 未写入。
+`tests/adapter/test_vllm_expert_replay.py` 在 gfx938 和 vLLM 0.33.0 下
+用独立子进程启用 Adapter 与 DeepGEMM 桥，执行真实 Core 的标准及
+batched 专家。每种工作区精度检查三种组合、每组连续三轮变输入回放。
+需要 DTK deepgemm，使用合成权重，不验证模型精度或通信。
+
 ## L2
 
 `tests/manifests/vllm_l2_models.json` 的三个默认模型复用现有本地目录，均为 TP1：

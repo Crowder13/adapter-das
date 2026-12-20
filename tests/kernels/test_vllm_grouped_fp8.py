@@ -73,3 +73,71 @@ def test_masked_non_aligned_capacity(ops, dtype):
     for expert, count in enumerate(rows):
         expected[expert, :count] = (expert + 1) * 1.0009765625
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_signed_strided_scales_and_empty_replay(ops, dtype):
+    """Check changing aligned live ranges against independent FP32 dequant."""
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        _check_strided_scales(ops[0], dtype)
+    finally:
+        torch.set_float32_matmul_precision(previous)
+
+
+def _check_strided_scales(kernels, dtype):
+    e, m, k, n = 5, 1024, 768, 2048
+    rng = torch.Generator(device="cuda").manual_seed(390)
+    w = torch.randn(e, n, k, device="cuda", generator=rng).to(torch.float8_e4m3fn)
+    ws = (
+        0.01 + torch.rand(e, k // 128, n // 128, device="cuda", generator=rng)
+    ).transpose(1, 2)
+    wd = w.float() * ws.repeat_interleave(128, 1).repeat_interleave(128, 2)
+    x = torch.empty(m, k, device="cuda", dtype=w.dtype)
+    xs = torch.empty(k // 128, m, device="cuda").T
+    ends = torch.empty(e, device="cuda", dtype=torch.int32)
+    y = torch.empty(m, n, device="cuda", dtype=dtype)
+
+    def run():
+        kernels.m_grouped_fp8_gemm_nt_contiguous(
+            (x, xs), (w, ws), y, ends, use_psum_layout=True
+        )
+
+    graph = torch.cuda.CUDAGraph()
+    for i, counts in enumerate(
+        [
+            [63, 0, 0, 65, 257],
+            [0, 128, 128, 0, 32],
+            [129, 1, 64, 193, 2],
+            [0, 0, 0, 0, 0],
+            [0, 0, 513, 0, 0],
+        ]
+    ):
+        x.copy_(torch.randn(m, k, device="cuda", generator=rng))
+        xs.uniform_(0.01, 1.0, generator=rng)
+        live = torch.zeros(m, device="cuda", dtype=torch.bool)
+        ref = torch.zeros(m, n, device="cuda")
+        xd = x.float() * xs.repeat_interleave(128, 1)
+        start = 0
+        layout = []
+        for j, c in enumerate(counts):
+            stop = start + c
+            layout.append(stop)
+            if c:
+                ref[start:stop] = xd[start:stop] @ wd[j].T
+                live[start:stop] = True
+            start = (stop + 127) // 128 * 128
+        ends.copy_(torch.tensor(layout, device="cuda", dtype=torch.int32))
+        y.fill_(-999)
+        if i == 0:
+            run()
+            with torch.cuda.graph(graph):
+                run()
+        else:
+            graph.replay()
+        assert (y[~live] == -999).all()
+        delta = (y.float()[live] - ref[live]).norm() / ref[live].norm().clamp_min(
+            1.0e-12
+        )
+        assert delta < (0.0005 if dtype == torch.float16 else 0.004), delta
