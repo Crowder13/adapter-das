@@ -2,6 +2,16 @@
 
 入口全部归 Adapter，不修改 Core、Plugin 或上游测试。L1 宿主契约、L1.5 组件数值、L2 真实模型分别留证。
 
+## L1 设备用例
+
+单卡 BW1100 车道从 `cpu_contracts.json` 的 `gpu` 分类自动选取
+`tests/kernels/test_vllm_*.py`，与宿主套件一样逐文件启动新解释器。
+仅把适用于该设备且不需要显式启用 Plugin 的用例放入此组。
+每个设备文件必须执行至少一个测试，全部节点通过；空收集、跳过、xfail、
+xpass、过滤、超时或缺少执行统计均记 FAIL。传统宿主套件可按条件跳过，
+没有通过节点时记 EMPTY。夜间 observe 保留失败记录，PR 沿用原阻断策略。
+本地用 `python -m tools.vllm_lane` 查看清单，`bash ci/vllm_host_lane.sh 0` 执行。
+
 ## L1.5
 
 `tests/manifests/vllm_l15_v033.json` 绑定官方 v0.33.0 commit `4ba787ec9959e566d3b587a796dff07673324da5`。首批 20 个精确节点覆盖激活 4、RMSNorm 8、RoPE 4、KV cache 4，包含 FP16/BF16、残差、非连续输入及 FP8 cache。
