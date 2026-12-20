@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import pytest
@@ -295,17 +296,35 @@ def _mega_seams(s, monkeypatch):
     return aiter_runtime, ops
 
 
+@dataclass(frozen=True)
+class _OfflineProvider:
+    """Keep the publication fixture independent of Torch and vendor imports."""
+    tilelang_enabled: bool
+    tilelang_pre: object
+    post: object
+    project: object
+    available = True
+
+    @property
+    def stage2_ready(self):
+        return not self.tilelang_enabled or self.tilelang_pre is not None
+
+    def fingerprint(self):
+        return {'tilelang_pre': self.tilelang_pre is not None}
+
+    def require_healthy(self):
+        pass
+
+
 @pytest.mark.parametrize('arch,enabled,ready', [
     ('gfx936', True, False), ('gfx938', True, True), ('gfx936', False, True),
 ])
 def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arch, enabled, ready):
-    from hcu_adapter.kernels.mhc_aiter import MhcAiterProvider
-
     _mega_seams(seams, monkeypatch)
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
-    provider = MhcAiterProvider(project=object(), post=object(), big_fuse=object(),
-                                tilelang_enabled=enabled, tilelang_pre=object() if enabled else None)
+    provider = _OfflineProvider(project=object(), post=object(), tilelang_enabled=enabled,
+                                tilelang_pre=object() if enabled else None)
     monkeypatch.setattr(seams.m, '_load_aiter_provider', lambda: provider)
     assert seams.m.install()
     active = seams.m._publication.provider
