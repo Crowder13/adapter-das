@@ -127,6 +127,35 @@ def test_diffusion_qknorm_rope_hip_portability_is_staged(tmp_path):
     assert any(relative_path in record["target"] for _, record in manifest["records"])
 
 
+def test_diffusion_qknorm_rope_v1_keeps_native_hip_shuffles(tmp_path):
+    from hcu_adapter.features.jit import jit_rope
+
+    root = tmp_path / "community" / "jit"
+    root.mkdir(parents=True)
+    _synthetic(root)
+    relative = "csrc/diffusion/qknorm_rope.cuh"
+    source = root / relative
+    source.parent.mkdir()
+    original = """
+      const auto [x0, x1] = cast<fp32x2_t>(input_vec[j]);
+      const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+        const auto [x0, x1] = cast<fp32x2_t>(vec[j]);
+        const auto [w0, w1] = cast<fp32x2_t>(weight_vec[j]);
+    shfl_idx32(kActiveMask, partner_bits, partner_lane);
+    shfl_idx32(kActiveMask, elems[i], partner_lane);
+    """ + "device.set_options<kDLGPU>();\n" * 3
+    source.write_text(original)
+    bundle, manifest = bridge.prepare(root, tmp_path / "cache")
+    staged = (bundle / relative).read_text()
+    assert source.read_text() == original
+    assert "const auto [" not in staged
+    assert staged.count("x0 = xy.x, x1 = xy.y") == 2
+    assert staged.count("w0 = weights.x, w1 = weights.y") == 2
+    assert staged.count("shfl_idx32(") == 2
+    assert staged.count("device.set_options<kDLGPU>();") == 3
+    assert any(relative in record["target"] for _, record in manifest["records"])
+
+
 def test_dsv4_q_rope_takes_the_order_triton_emits_on_hcu(tmp_path):
     """kBatchedRopeOrder: the batched Triton kernel it replaces rounds both products."""
     from hcu_adapter.features.jit import jit_dpskmeta
@@ -800,12 +829,13 @@ def _functions(root, tree):
                  for p in map(pathlib.Path, files or []))
 """
     loader_text = """def load_jit(*args, cpp_files=None, cuda_files=None, extra_include_paths=None,
-                  extra_dependencies=None):
+                  extra_dependencies=None, extra_cuda_cflags=None):
     includes = list(DEFAULT_INCLUDE) + (extra_include_paths or [])
     for dep in extra_dependencies or []:
         includes += REGISTERED_DEPENDENCIES[dep]()
     spec = BuildSpec(cpp_files=resolve_sources(cpp_files),
                      cuda_files=resolve_sources(cuda_files),
+                     cuda_cflags=tuple(extra_cuda_cflags or ()),
                      include_paths=tuple(includes))
     return ninja.generate(spec)
 """
@@ -920,6 +950,31 @@ def test_include_entries_prepended_after_binding_keep_priority(source, tmp_path)
     assert captured[-1].include_paths == (
         str(overlay), str(bundle / "include"), str(bundle / "cuda-headers"), str(tmp_path),
     )
+
+
+def test_nvcc_denormal_switch_is_dropped_from_the_device_flags(source, tmp_path, caplog):
+    # sglang's kernel specs name nvcc's --ftz=false (rope.py, deep_select.py). The DTK
+    # driver stops on it ("dcc: error: unsupported option '--ftz=false'", the
+    # sgl_kernel_jit_bf16_rope_scale_store build in the 1.0.0 image) and keeps
+    # denormals by default. Asking to flush them is left alone: dropping that
+    # would change numerics instead of failing the build.
+    root, tree = source
+    bundle, _ = bridge.prepare(root, tmp_path / "cache")
+    resolver, loader, captured = _functions(root, tree)
+    bridge.bind(resolver, loader, root, bundle)
+    caplog.clear()
+    with pytest.raises(_SpecCaptured):
+        loader("ftz", extra_cuda_cflags=["--ftz=false", "-O3", "--ftz=true"])
+    assert captured[-1].cuda_cflags == ("-O3", "--ftz=true")
+    # Each build that names the switch says so; a build that does not name it is silent.
+    reported = [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"]
+    assert reported == [
+        "HCU adapter: jit: dropping the nvcc denormal switch the DTK driver rejects: ['--ftz=false']"
+    ]
+    with pytest.raises(_SpecCaptured):
+        loader("plain", extra_cuda_cflags=["-O3"])
+    assert captured[-1].cuda_cflags == ("-O3",)
+    assert [r.getMessage() for r in caplog.records if r.name == "hcu.adapter"] == reported
 
 
 def test_preflight_failure_leaves_both_entries_unmodified(source, tmp_path):
@@ -1112,3 +1167,32 @@ def test_gpu_original_quant_compilation_and_variable_graph_replay(group_size, ba
         torch.testing.assert_close(dequant, want, atol=magnitude * .02, rtol=.13)
         assert torch.nn.functional.cosine_similarity(dequant, want, dim=0) >= .9999
         assert torch.nn.functional.cosine_similarity(dequant, groups.flatten(), dim=0) >= .999
+
+
+def test_cached_bundle_rechecks_transform_approval(tmp_path, monkeypatch):
+    from hcu_adapter.infra import registry
+
+    root = tmp_path / "jit"
+    root.mkdir()
+    _synthetic(root)
+    cache = tmp_path / "cache"
+    bundle, manifest = bridge.prepare(root, cache)
+    assert bridge.prepare(root, cache)[0] == bundle
+    args, kwargs = manifest["records"][0]
+    revoked = (args[0], kwargs["detail"])
+    monkeypatch.setattr(
+        registry, "TEXT_PATCH_ALLOWLIST", set(registry.TEXT_PATCH_ALLOWLIST) - {revoked}
+    )
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, cache)
+    with pytest.raises(RuntimeError, match="unreviewed compiler transformation"):
+        bridge.prepare(root, tmp_path / "cold")
+
+
+def test_qwen4_transform_catalog_is_complete():
+    from hcu_adapter.features.jit import jit_qwen4
+    from hcu_adapter.infra import registry
+
+    for pairs in jit_qwen4._PATCHES.values():
+        for needle, _ in pairs:
+            assert ("rms_norm", needle.splitlines()[0]) in registry.TEXT_PATCH_ALLOWLIST
