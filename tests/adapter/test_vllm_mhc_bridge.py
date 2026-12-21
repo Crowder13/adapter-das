@@ -304,6 +304,8 @@ class _OfflineProvider:
     tilelang_pre: object
     post: object
     project: object
+    tilelang_module: object = None
+    tilelang_source_digest: str = ''
     available = True
 
     @property
@@ -321,13 +323,14 @@ class _OfflineProvider:
     ('gfx936', True, False), ('gfx938', True, True), ('gfx936', False, True),
 ])
 def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arch, enabled, ready):
-    _mega_seams(seams, monkeypatch)
+    runtime, _ = _mega_seams(seams, monkeypatch)
     monkeypatch.setenv('HCU_VLLM_MHC_MEGA', '0')
     monkeypatch.setattr(host, 'detect_hcu', lambda: host.HcuDetection(True, arch, 'test'))
     provider = _OfflineProvider(project=object(), post=object(), tilelang_enabled=enabled,
                                 tilelang_pre=object() if enabled else None)
     monkeypatch.setattr(seams.m, '_load_aiter_provider', lambda: provider)
     assert seams.m.install()
+    assert runtime.architecture == arch
     active = seams.m._publication.provider
     assert active.tilelang_enabled is enabled
     assert active.stage2_ready is ready
@@ -335,6 +338,8 @@ def test_tilelang_pre_respects_device_before_publication(seams, monkeypatch, arc
     assert active.fingerprint()['tilelang_pre'] is (enabled and ready)
     if not ready:
         assert active.tilelang_pre is None
+        assert active.tilelang_module is None
+        assert active.tilelang_source_digest == 'unsupported-gfx936'
         assert provider.tilelang_pre is not None
     else:
         assert active is provider
@@ -361,18 +366,17 @@ def test_gfx936_head_uses_core_triton_and_preserves_outer_shape(seams, monkeypat
     s = seams
     head, ops = _head_seams(s, monkeypatch, mode=mode)
     s.m.torch.bfloat16 = object()
-    s.m.torch.empty = Mock()
     x = Mock(shape=(2, 3, 4, 4096), device='hcu')
     flat = x.view.return_value
     flat.shape = (6, 4, 4096)
     assert s.m.install()
     assert s.mhc.HAS_TILELANG_MHC
-    assert (s.mhc.MHCPostOp in s.selection) == (mode == 'aiter')
+    assert s.mhc.MHCPostOp in s.selection
     assert head in s.selection
     result = head().forward_hip(x, 'fn', 'scale', 'base', 1e-6, 1e-5)
     x.view.assert_called_once_with(-1, 4, 4096)
-    s.m.torch.empty.assert_called_once_with(6, 4096, dtype=s.m.torch.bfloat16, device='hcu')
-    out = s.m.torch.empty.return_value
+    x.new_empty.assert_called_once_with((6, 4096), dtype=s.m.torch.bfloat16)
+    out = x.new_empty.return_value
     ops.hc_head_triton.assert_called_once_with(flat, 'fn', 'scale', 'base', out, 4096, 1e-6, 1e-5, 4)
     out.view.assert_called_once_with(2, 3, 4096)
     assert result is out.view.return_value
@@ -910,3 +914,46 @@ def test_delayed_wrapper_norm_weight_routes_m_le_64_to_boundary_and_gt_64_to_meg
     else:
         assert [c[0] for c in calls] == ["mega", "norm"]
         assert output == ("upd", "p", "c", normed_layer, "pre")
+
+
+def test_gfx936_avoids_unsupported_tilelang_bf16_conversion():
+    from hcu_adapter.kernels.mhc_aiter import MhcAiterProvider
+
+    provider = MhcAiterProvider(tilelang_enabled=True, tilelang_pre=object(),
+                                big_fuse=object(), post=object())
+    selected = module._provider_for_arch(provider, "gfx936")
+    assert selected.tilelang_enabled and not selected.stage2_ready
+    assert selected.post is provider.post
+    assert module._provider_for_arch(provider, "gfx938") is provider
+    legacy = MhcAiterProvider(big_fuse=object())
+    assert module._provider_for_arch(legacy, "gfx936") is legacy
+
+
+@pytest.mark.parametrize("outer", [(0,), (1,), (3,), (2, 3)])
+def test_triton_head_keeps_outer_shape_and_abi(monkeypatch, outer):
+    import torch
+
+    x = torch.randn(*outer, 4, 16, dtype=torch.bfloat16)
+    fn = torch.randn(4, 64)
+    scale, base = torch.ones(1), torch.zeros(4)
+
+    def head(flat, weight, s, b, out, width, rms_eps, hc_eps, mult):
+        assert flat.shape == (x.numel() // 64, 4, 16)
+        assert weight is fn and s is scale and b is base
+        assert (width, rms_eps, hc_eps, mult) == (16, 1e-6, 1e-5, 4)
+        out.copy_(flat[:, 0])
+
+    monkeypatch.setattr(torch.ops.vllm, "hc_head_triton", head, raising=False)
+    op = module._triton_head(SimpleNamespace(HCHeadOp=object))()
+    result = op.forward_hip(x, fn, scale, base, 1e-6, 1e-5)
+    torch.testing.assert_close(result, x[..., 0, :])
+
+
+def test_gfx936_torch_post_uses_native_residual():
+    from types import SimpleNamespace
+    from hcu_adapter.bridges import vllm_mhc
+
+    args = tuple(object() for _ in range(4))
+    op = vllm_mhc._torch_post(SimpleNamespace(MHCPostOp=object),
+                              SimpleNamespace(mhc_post_torch=lambda *values: values))()
+    assert op.forward_hip(*args) == args
