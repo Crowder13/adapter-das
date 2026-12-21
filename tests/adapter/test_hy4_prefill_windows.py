@@ -78,10 +78,17 @@ def test_other_layouts_keep_compacted_scores(kwargs):
     assert windows.current.get() is None
 
 
-def test_budget_overflow_retains_bounded_compaction():
+def test_full_window_can_reuse_the_compact_output_budget():
     windows, run, calls, starts, ends = fixture(rows=4, budget=64)
     result = windows.scope(run)()
-    assert result.shape == (4, 4)
+    assert result.shape == (4, 8)
+    assert calls[0][1] is starts and calls[0][2] is ends
+
+
+def test_budget_overflow_retains_bounded_compaction():
+    windows, run, calls, starts, _ = fixture(rows=5, budget=64)
+    result = windows.scope(run)()
+    assert result.shape == (5, 4)
     assert torch.equal(calls[0][1], torch.zeros_like(starts))
 
 
@@ -128,9 +135,9 @@ def test_wrong_logit_owner_is_rejected():
     assert windows.current.get() is None
 
 
-@pytest.mark.parametrize('budget,columns', [(256, 8), (64, 4)])
+@pytest.mark.parametrize('budget,direct_rows', [(256, 8), (64, 4)])
 @pytest.mark.parametrize('rank,multiple_chunks', [(None, False), (0, True), (1, True), (2, True)])
-def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, multiple_chunks):
+def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, rank, multiple_chunks):
     """Execute Core's real loop, isolating device kernels and workspace leaves."""
     import inspect
     from vllm.model_executor.layers import sparse_attn_indexer as native
@@ -204,7 +211,7 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, columns, rank, 
     for c in chunks:
         lo, hi = max(c.token_start, active[0]), min(c.token_end, active[1])
         if lo < hi:
-            width = 8 if (hi-lo)*8*4 <= budget else 4
+            width = 8 if hi-lo <= direct_rows else 4
             expected_calls.append((width, starts[lo:hi] if width == 8 else torch.zeros_like(starts[lo:hi]),
                                    ends[lo:hi] if width == 8 else ends[lo:hi]-starts[lo:hi]))
     assert len(topk_calls) == len(expected_calls)

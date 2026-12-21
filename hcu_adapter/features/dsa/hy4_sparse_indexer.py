@@ -154,10 +154,15 @@ def make_prefill(provider, compact, temporary_bytes, *, windows=None):
                 or keys.dtype != query.dtype or scales.dtype != torch.float32):
             raise ValueError('HY4 indexer requires FP8 Q/K, folded Q scale and FP32 K scale')
         rows, columns = query.shape[0], keys.shape[0]
-        if rows and max_seqlen_k and 4 * columns > temporary_bytes:
+        row_bytes = 4 * columns
+        step = temporary_bytes // row_bytes if columns else 0
+        if rows and max_seqlen_k and columns and not step:
             raise ValueError('HY4 vendor full-logit row exceeds the temporary memory budget')
+        # Native row windows can skip compaction when the full result fits
+        # within the fallback's compact output plus one vendor tile.
+        compact_peak_bytes = 4 * rows * max_seqlen_k + step * row_bytes
         if (windows is not None and rows and max_seqlen_k and columns
-                and 4 * rows * columns <= temporary_bytes):
+                and rows * row_bytes <= compact_peak_bytes):
             scores = windows.try_prefill(provider, query, keys, scales, weights, starts, ends)
             if scores is not None:
                 return scores
@@ -166,7 +171,6 @@ def make_prefill(provider, compact, temporary_bytes, *, windows=None):
             return output
         if not columns:
             return output.fill_(-float('inf'))
-        step = max(1, temporary_bytes // (4 * columns))
         for begin in range(0, rows, step):
             stop = min(rows, begin + step)
             scores = provider(query[begin:stop], keys, scales, weights[begin:stop],
