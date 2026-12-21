@@ -43,15 +43,31 @@ def _c4_paged_logits(q_fp8, cache, weights, lengths, tables, metadata,
     return kernel(q_fp8, cache, weights, lengths, tables, max_model_len)
 
 
+def _has_aiter_paged_mqa(core):
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not (rocm_aiter_ops.is_enabled() or rocm_aiter_ops.is_rdna_aiter_enabled()):
+        return False
+    try:
+        return core.paged_mqa_logits_module() is not None
+    except ModuleNotFoundError as error:
+        # find_spec can raise if an optional AITER parent package is absent.
+        if error.name in ('aiter', 'aiter.ops', 'aiter.ops.triton', 'aiter.ops.triton.attention'):
+            return False
+        raise
+
+
 def _tp_paged_logits(q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
                      schedule_metadata, max_model_len, *, compress_ratio=1):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as core
 
-    if compress_ratio == 4 and q_fp8.shape[1] == 2:
-        # Core's two-token Torch fallback reads interleaved scales. C4 stores
-        # scales at the end of each page, which may also have trailing padding.
+    # Core's Torch fallback reads lengths on the host for single rows (including
+    # flattened speculative batches), and assumes interleaved scales for pairs.
+    if compress_ratio == 4 and (
+        q_fp8.shape[1] == 2 or (q_fp8.shape[1] == 1 and not _has_aiter_paged_mqa(core))
+    ):
         if kv_cache_fp8.shape[1] % 64:
-            raise ValueError('Two-token C4 decode requires 64-aligned pages')
+            raise ValueError('C4 Triton decode requires 64-aligned pages')
         return core.rocm_fp8_paged_mqa_logits_triton(
             q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len)
     return core.rocm_fp8_paged_mqa_logits(
