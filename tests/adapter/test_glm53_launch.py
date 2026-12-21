@@ -38,7 +38,7 @@ def process(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "execve", Mock())
     monkeypatch.setattr(hcu_config, "_STATE", {"loaded": False})
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(launch.Path, "exists", lambda p: str(p) == "/dev/kfd")
+    monkeypatch.setattr(launch.Path, "exists", lambda p: p.as_posix() == "/dev/kfd")
     monkeypatch.setattr(launch, "importlib", SimpleNamespace(util=Mock()))
     monkeypatch.setattr(launch, "_hcu_entry_point", Mock(return_value=True))
     with patch.dict(os.environ, {}, clear=True):

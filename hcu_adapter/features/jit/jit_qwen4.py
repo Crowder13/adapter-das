@@ -262,7 +262,11 @@ def _apply(root, register):
         applied, skipped = _apply_file(
             root / "csrc" / relpath, relpath, pairs, register
         )
-        if skipped:
+        if skipped == "native":
+            LOG.info(
+                "jit_elementwise: %s native (upstream already implements it)", relpath
+            )
+        elif skipped == "absent":
             LOG.info(
                 "jit_elementwise: %s absent (tree predates the module)", relpath
             )

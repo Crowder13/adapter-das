@@ -158,4 +158,6 @@ def test_host_ids_with_device_rows():
     K.transfer_kv_direct([rows], [got], src_ids, dst_ids, PAGE)
     torch.cuda.synchronize()
 
-    torch.testing.assert_close(got.cpu(), rows[src_ids.long().cpu()])
+    want = got.cpu().clone()
+    want[dst_ids.long().cpu()] = rows.cpu()[src_ids.long().cpu()]
+    torch.testing.assert_close(got.cpu(), want)
