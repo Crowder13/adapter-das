@@ -26,6 +26,11 @@ import sys
 import time
 import urllib.request
 
+if __name__ == "__main__" and not __package__:
+    import vllm_parallel_report as parallel
+else:
+    from ci import vllm_parallel_report as parallel
+
 JOBS = [
     ("l15", "L1.5 SGLang 上游门禁"),
     ("vllm-build", "vLLM 构建"),
@@ -70,6 +75,19 @@ def load_needs():
 OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-parallel"}
 
 
+def model_results(outputs, jid):
+    raw = outputs.get("models")
+    try:
+        if not raw and jid == "vllm-parallel":
+            summary = json.loads(outputs.get("summary") or "{}")
+            models = summary.get("models") if isinstance(summary, dict) else None
+        else:
+            models = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return models if isinstance(models, dict) else {}
+
+
 def job_results(needs):
     results = {}
     for jid, _ in JOBS:
@@ -84,6 +102,10 @@ def job_results(needs):
             if (not isinstance(items, dict) or not items or report.get("verdict") != "PASS"
                     or any(item != "PASS" for item in items.values())):
                 state = "failure"
+            elif jid == "vllm-parallel":
+                models = model_results(needs[jid]["outputs"], jid)
+                if models != report.get("models") or parallel.failures(items, models):
+                    state = "failure"
         results[jid] = state
     return results
 
@@ -118,31 +140,32 @@ def overall(results, needs=None):
 
 
 def l2_markdown(needs, jid="l2", label="SGLang L2", order_env="L2_MODELS"):
-    raw = needs.get(jid, {}).get("outputs", {}).get("models") or ""
-    try:
-        models = json.loads(raw) if raw else {}
-    except json.JSONDecodeError:
-        models = {}
-    if not models:
+    models = model_results(needs.get(jid, {}).get("outputs", {}), jid)
+    if not models and jid != "vllm-parallel":
         return f"**{label} 判定**\n未取到 result 文件（suite 未执行或该 job 被取消）"
 
-    order = env(order_env).split() or list(models)
+    order = parallel.model_ids() if jid == "vllm-parallel" else env(order_env).split() or list(models)
+    items = (job_items(needs, jid) or {}) if jid == "vllm-parallel" else None
     lines = [f"**{label} 判定**"]
     for mid in order:
         gates = models.get(mid) or {}
-        if not gates:
+        if not isinstance(gates, dict) or not gates:
             lines.append(f"**{mid}** — 未执行（无 result 文件）")
             continue
         parts = []
-        for key, label in GATES:
+        if items is not None and items.get(mid) != "PASS":
+            parts.append("总判定 ❌")
+        for key, gate_label in GATES:
             state = gates.get(key)
             if state == "PASS":
-                parts.append(f"{label} ✅")
+                parts.append(f"{gate_label} ✅")
             elif state == "FAIL":
-                parts.append(f"{label} ❌")
+                parts.append(f"{gate_label} ❌")
+            elif jid == "vllm-parallel":
+                parts.append(f"{gate_label} ❌（缺少有效结果）")
             else:
                 # 文件被 judge_model 截断或 G1 之后就中断时会缺门
-                parts.append(f"{label} ⏭️")
+                parts.append(f"{gate_label} ⏭️")
         lines.append(f"**{mid}**  " + "  ".join(parts))
     return "\n".join(lines)
 
@@ -238,7 +261,7 @@ def build_card(needs, results, status_text, template):
     for jid, label, order in (
         ("l2", "SGLang L2", "L2_MODELS"),
         ("vllm-l2", "vLLM L2", "VLLM_L2_MODELS"),
-        ("vllm-parallel", "vLLM TP2 / EP2", "VLLM_PARALLEL_MODELS"),
+        ("vllm-parallel", "vLLM TP2 / EP2", None),
     ):
         if results.get(jid, "skipped") != "skipped":
             elements.append({"tag": "div", "text": {"tag": "lark_md", "content":

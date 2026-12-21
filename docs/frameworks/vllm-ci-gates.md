@@ -123,7 +123,11 @@ HCU_ADAPTER_HOST=none VLLM_PLUGINS=hcu_adapter python3 -m tools.vllm_model_suite
 新增的通信、就绪、观察与双卡模型任务先采用观察模式。只允许测试步骤失败后继续
 汇总，构建、下载、安装、设备检查和上传失败仍会使任务失败。见各任务
 `results/vllm-*/workflow-summary.json` 和飞书卡片。观察失败或缺少报告显示红色。
-手动 PR 扩展任务仍按原退出码判定。
+安装后再次检查预留设备并创建全新的结果目录，两项均成功后才运行观察用例。
+双卡验收以 `tests/manifests/vllm_parallel_models.json` 为准，每个模型都必须提供
+`items` 判定和 G1–G4 明细。缺失或未通过的检查列在 `failed_checks` 中。
+飞书缺少独立的 `models` 输出时回读 `summary.models`，明细不完整或两份结果
+不一致时标红。手动 PR 扩展任务仍按原退出码判定。
 
 CPU 回归验证控制器、HTTP 替身和进程生命周期。设备算子、模型准确率及性能的通过证据须来自相应硬件运行。
 
