@@ -92,6 +92,14 @@ def test_reject_incomplete_final_pcm_frame(channels, tail):
         _read_wav(BytesIO(raw))
 
 
+def test_truncated_ancillary_chunk_is_a_decode_error():
+    # The optional chunk claims more bytes than remain in the RIFF container.
+    stream = BytesIO(b"RIFF" + struct.pack("<I", 16) + b"WAVEJUNK"
+                     + struct.pack("<I", 16) + bytes(4))
+    with pytest.raises(ValueError, match="Invalid or unsupported PCM WAV"):
+        _read_wav(stream)
+
+
 def test_odd_sized_pcm_chunk_allows_riff_padding():
     raw = bytearray(wav_bytes([128, 64, 192], width=1).getvalue())
     raw.append(0)

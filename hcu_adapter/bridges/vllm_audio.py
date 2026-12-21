@@ -49,7 +49,8 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
             # wave rounds the data chunk down to complete frames. Request
             # one more frame so a partial last sample/channel is not dropped.
             frames = handle.readframes(count + 1)
-    except (wave.Error, EOFError) as exc:
+    except (wave.Error, EOFError, RuntimeError) as exc:
+        # wave raises RuntimeError when skipping a chunk past the RIFF boundary.
         raise ValueError("Invalid or unsupported PCM WAV audio") from exc
     if len(frames) != count * channels * width:
         raise ValueError("Truncated PCM WAV audio")
