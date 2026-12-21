@@ -27,8 +27,10 @@ import time
 import urllib.request
 
 if __name__ == "__main__" and not __package__:
+    import vllm_numerics_report as numerics
     import vllm_parallel_report as parallel
 else:
+    from ci import vllm_numerics_report as numerics
     from ci import vllm_parallel_report as parallel
 
 JOBS = [
@@ -41,6 +43,7 @@ JOBS = [
     ("vllm-comm", "vLLM 双卡通信"),
     ("vllm-readiness", "vLLM 启动与图模式"),
     ("vllm-observe", "vLLM 模型观察"),
+    ("vllm-numerics", "vLLM 精度与算子"),
     ("vllm-parallel", "vLLM TP2 / EP2"),
 ]
 ICON = {"success": "✅", "failure": "❌", "cancelled": "⚪", "skipped": "⏭️"}
@@ -72,7 +75,7 @@ def load_needs():
         return {}
 
 
-OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-parallel"}
+OBSERVE_JOBS = {"vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics", "vllm-parallel"}
 
 
 def model_results(outputs, jid):
@@ -101,6 +104,8 @@ def job_results(needs):
             items = report.get("items") if isinstance(report, dict) else None
             if (not isinstance(items, dict) or not items or report.get("verdict") != "PASS"
                     or any(item != "PASS" for item in items.values())):
+                state = "failure"
+            elif jid == "vllm-numerics" and not numerics.complete(report):
                 state = "failure"
             elif jid == "vllm-parallel":
                 models = model_results(needs[jid]["outputs"], jid)
@@ -197,6 +202,9 @@ def details_markdown(needs, results):
             continue
         result = results.get(jid, "skipped")
         items = job_items(needs, jid)
+        if jid == "vllm-numerics" and items:
+            report = json.loads(needs[jid]["outputs"]["summary"])
+            lines.extend(numerics.lines(report))
         if items is None:
             if jid in OBSERVE_JOBS and result == "failure":
                 lines.append(f"**{label}** 缺少有效验收记录")

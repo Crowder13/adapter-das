@@ -27,7 +27,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("actions/upload-artifact@v4", [s.get("uses") for s in build["steps"]])
         self.assertEqual(json.dumps(build).count("bash packaging/build.sh"), 1)
         self.assertIn("vllm-build", jobs["notify"]["needs"])
-        for name in ("lane", "l15", "l2", "comm", "readiness", "observe", "parallel"):
+        for name in ("lane", "l15", "l2", "comm", "readiness", "observe", "numerics", "parallel"):
             jid = "vllm-" + name
             job = jobs[jid]
             self.assertIn("vllm-build", job["needs"])
@@ -263,7 +263,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("source-commit: ${{ needs.build.outputs.source_commit }}", block)
         manual = pr.split("  vllm-extended:")[1]
         self.assertIn("github.event_name == 'workflow_dispatch'", manual)
-        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe"):
+        for suite in ("vllm-comm", "vllm-readiness", "vllm-observe", "vllm-numerics"):
             self.assertIn(suite, manual)
             self.assertIn(suite, validation)
         self.assertIn('[[ "$L0_COMMIT" == "$SOURCE_COMMIT" ]]', validation)
