@@ -111,6 +111,12 @@ TEXT_PATCH_ALLOWLIST = {
     ),
     ("per_token_quant", "#include <sgl_kernel/atomic.cuh>"),
     ("per_token_quant", "static_cast<DST_DTYPE>(value)"),
+    # same cast on sglang v1.0.1: the clamp moved into the cast argument (NaN
+    # maps to +448 by fminf); the DTK conversion takes the same argument.
+    (
+        "per_token_quant",
+        "static_cast<DST_DTYPE>(fminf(value, math::FP8_E4M3_MAX))",
+    ),
     ("per_token_quant", "math::FP8_E4M3_MAX"),
     ("per_token_quant", " / math::FP8_E4M3_MAX"),
     ("per_token_quant", "#include <sgl_kernel/tensor.h>"),
@@ -255,6 +261,13 @@ TEXT_PATCH_ALLOWLIST = {
     ),
     ("platform_detect", "template <bool kUsePDL>\n__global__ void concat_mla_absorb_q_kernel("),
     ("platform_detect", "    LaunchKernel(grid_size, block_size, device.unwrap())\n        .enable_pdl(kUsePDL)("),
+    # same launcher on sglang v1.0.1: block size spelled out, strides read off
+    # the tensors; the device kernel is unchanged, so is the native insert.
+    (
+        "platform_detect",
+        "    LaunchKernel(grid_size, kNumWarpsPerBlock * 32, device.unwrap())\n"
+        "        .enable_pdl(kUsePDL)(",
+    ),
     # deepseek_v4/paged_mqa_metadata.cuh includes NVIDIA cub for BlockScan;
     # DTK ships hipCUB only (namespace cub mirrors the API, umbrella header
     # per the tree's own lora JIT convention) — DSV4-Flash decode graph
@@ -405,6 +418,8 @@ TEXT_PATCH_ALLOWLIST = {
     # kDLCUDA; ROCm tensors arrive as kDLROCM (upstream's own kDLGPU
     # indirection in utils.cuh exists for this reason). Six identical sites.
     ("platform_detect", "        .with_device<kDLCUDA>(device)"),
+    # same option on sglang v1.0.1, set on the symbolic device (two sites).
+    ("platform_detect", "device.set_options<kDLCUDA>();"),
     # mamba/causal_conv1d.cuh host side: SymbolicDevice is pinned to kDLCUDA
     # in both entry points; same class as concat_mla above, rewritten to the
     # kDLGPU indirection (sglang v1.0.0 reaches this kernel from Mamba2).
