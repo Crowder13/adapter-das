@@ -387,6 +387,10 @@ vLLM 可选验收沿用上述文档及 `ci/vllm_extended.sh`。L1.6 用独立进
 eager/graph 与捕获数，双卡显式 DeepEP LL 在两种总控下都保留 ABI 兼容，
 单项禁用须用可用的 DTK Buffer 验证原方法未变。模型升级用同一题集、设备和
 权重做观察对照，输出长度变化时不计算延迟比。真实任务只使用预留设备。
+Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
+单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
+单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
+
 
 | 你要做的事 | 先读 |
 |---|---|

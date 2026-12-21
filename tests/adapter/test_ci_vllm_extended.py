@@ -92,7 +92,7 @@ def test_manual_jobs_keep_reserved_device_policy():
     assert 'bash ci/vllm_validation_install.sh "$WHEEL_DIR" "$BUILT_TREE"' in workflow
     assert "SUITE" in reusable and '[[ -n "$WHEEL_DIR" && -n "$SOURCE_TREE"' in reusable
     assert "!startsWith(inputs.lane, 'vllm')" in workflow
-    assert "inputs.suite == 'vllm-comm' && '0,1'" in reusable
+    assert "inputs.suite == 'vllm-comm') && '0,1'" in reusable
     assert reusable.index("vllm_validation_install.sh") < reusable.index("bash ci/vllm_extended.sh")
     script = (root / "ci/vllm_extended.sh").read_text(encoding="utf-8")
     for name in ("vllm-comm", "vllm-readiness", "vllm-observe"):
