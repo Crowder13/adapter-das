@@ -1,10 +1,14 @@
 from io import BytesIO
+import sys
+from types import ModuleType
+from unittest.mock import Mock
 import struct
 import wave
 
 import numpy as np
 import pytest
 
+from hcu_adapter.bridges import vllm_audio as bridge
 from hcu_adapter.bridges.vllm_audio import _read_wav, _wav_load_audio
 
 
@@ -14,10 +18,9 @@ def wav_bytes(values, *, channels=1, sample_rate=16000, width=2):
         handle.setnchannels(channels)
         handle.setsampwidth(width)
         handle.setframerate(sample_rate)
-        if width == 2:
-            handle.writeframes(b"".join(struct.pack("<h", value) for value in values))
-        else:
-            raise AssertionError("test helper only creates 16-bit WAV")
+        handle.writeframes(b"".join(
+            value.to_bytes(width, "little", signed=width != 1) for value in values
+        ))
     return output
 
 
@@ -29,9 +32,85 @@ def test_read_wav_decodes_pcm_and_preserves_channels():
     assert np.isclose(data[0, 2], 32767 / 32768)
 
 
-def test_wav_loader_resamples_and_enforces_limits():
+def test_wav_loader_resamples_and_enforces_limits(monkeypatch):
+    def resample(data, native_sr, target_sr):
+        assert (native_sr, target_sr) == (16000, 8000)
+        return data[:, ::2]
+
+    monkeypatch.setattr(bridge, "_resample", resample)
     data, rate = _wav_load_audio(wav_bytes([0] * 160), sr=8000)
     assert rate == 8000
     assert data.shape == (80,)
     with pytest.raises(ValueError, match="maximum allowed duration"):
         _wav_load_audio(wav_bytes([0] * 160), sr=16000, max_duration_s=0.001)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_pcm_signedness_and_scale(width):
+    half = 1 << (8 * width - 1)
+    mid = 128 if width == 1 else 0
+    values, _ = _read_wav(wav_bytes([mid - half, mid, mid + half - 1], width=width))
+    assert values.dtype == np.float32
+    np.testing.assert_allclose(values[0], [-1, 0, 1 - 1 / half])
+
+
+@pytest.mark.parametrize("limits", [
+    {"max_duration_s": .001}, {"max_decode_bytes": 639},
+    {"max_decode_bytes": 1000, "sr": 32000},
+])
+def test_limits_before_read(monkeypatch, limits):
+    stream = wav_bytes([128] * 160, width=1)
+    monkeypatch.setattr(wave.Wave_read, "readframes", lambda *_: pytest.fail("read PCM"))
+    with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE"):
+        _read_wav(stream, **limits)
+
+
+def test_exact_decoded_budget_and_truncation(tmp_path):
+    stream = wav_bytes([-32768, 0, 0, 16384], channels=2)
+    path = tmp_path / "stereo.WAV"
+    path.write_bytes(stream.getvalue())
+    assert bridge._is_wav(path)
+    data, sr = _wav_load_audio(path, sr=None, max_decode_bytes=16)
+    np.testing.assert_equal(data, [-.5, .25])
+    assert sr == 16000
+    with pytest.raises(ValueError, match="Truncated"):
+        _read_wav(BytesIO(stream.getvalue()[:-2]))
+    with pytest.raises(ValueError, match="Invalid"):
+        _read_wav(BytesIO(b"RIFF" + struct.pack("<I", 4) + b"WAVE"))
+
+
+def test_install_preserves_core_and_explicit_backends(monkeypatch):
+    media = ModuleType("vllm.multimodal.media")
+    media.audio = ModuleType("vllm.multimodal.media.audio")
+    original = media.audio.load_audio = Mock(return_value="core")
+    original._hcu_wav_fallback = False
+    monkeypatch.setitem(sys.modules, media.__name__, media)
+    assert bridge.install()
+    assert not bridge.install()
+    load = media.audio.load_audio
+    wav = wav_bytes([0, 16384])
+    assert load(wav, sr=None) == "core"
+    original.side_effect = ValueError("invalid audio")
+    with pytest.raises(ValueError, match="invalid audio"):
+        load(wav, sr=None)
+    original.side_effect = ImportError("unavailable")
+    for backend in ("pyav", "soundfile", "torchcodec"):
+        with pytest.raises(ImportError, match="unavailable"):
+            load(wav, backend=backend)
+    other = BytesIO(b"fLaC" + bytes(12))
+    other.seek(2)
+    with pytest.raises(ImportError, match="unavailable"):
+        load(other, sr=None)
+    assert other.tell() == 2
+    data, rate = load(wav, backend="auto", sr=None)
+    np.testing.assert_equal(data, [0, .5])
+    assert rate == 16000
+
+
+def test_fallback_preserves_stereo_and_rejects_bad_target_rate():
+    stream = wav_bytes([-32768, 0, 0, 16384], channels=2)
+    data, sr = _wav_load_audio(stream, mono=False, sr=None)
+    np.testing.assert_equal(data, [[-1, 0], [0, .5]])
+    assert sr == 16000
+    with pytest.raises(ValueError, match="sample rate"):
+        _wav_load_audio(stream, sr=0)

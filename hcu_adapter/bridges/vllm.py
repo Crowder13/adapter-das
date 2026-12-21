@@ -699,11 +699,12 @@ def hcu_runtime_plugin() -> None:
             LOG.info("VLLM_HCU_USE_CUSTOM_OPS=0: retaining upstream paths for optional vLLM operators")
         vllm_version = _ensure_vllm_compatible()
         _ensure_hcu_platform_selected()
-        from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
-
-        install_audio_wav_fallback()
         configure_vllm_hip_runtime_path()
         _require_vllm_hip_runtime_abi()
+        if vllm_version.split(".")[:2] == ["0", "33"]:
+            from hcu_adapter.bridges.vllm_audio import install as install_audio_wav_fallback
+
+            install_audio_wav_fallback()
         from hcu_adapter.bridges.vllm_tokenizer_aliases import install as install_tokenizer_aliases
 
         install_tokenizer_aliases()
