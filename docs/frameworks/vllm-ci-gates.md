@@ -86,12 +86,48 @@ G3 仅是 smoke 锚点，不代表 HumanEval、GPQA 或完整精度验收。Grap
 
 ## CI 与通知
 
-共用作业是 `.github/workflows/vllm-validation.yml`。PR 复用 build 车道的配对 wheel，先核对完整 Git tree（包含 native/sgl_kernel），再核对 Adapter 源码与安装文件逐字节一致；nightly 从相同触发 commit 构建并安装配对 wheel。不能只装纯 Python Adapter 而忽略 native kernel 互锁。
+PR 的 `vllm/ci-vllm/ci-all` 标签选择 L1 与 L1.5。常规 PR 不启动模型服务。
+PR 手动任务沿用公共构建和共享目录。Nightly 使用独立构建产物。
 
-- PR 的 `vllm/ci-vllm/ci-all` 标签选择 L1 与 L1.5；L2 延续 nightly/手动策略，不挂常规 MR。
-- Nightly 新增 `vllm-l15` 和 `vllm-l2`；手动 `hosts=vllm` 可只跑 vLLM，`vllm_l2_models=q25-05b` 可先验收小模型。
-- L1.5 使用既有单卡 runner，L2 使用既有四卡 runner 池；首批 TP1 配方只用显式设备 0。
-- `results/vllm-*/` 上传原始证据，通知按框架和层级展示；observe 的 FAIL 不会被 job success 掩盖。
+### Nightly 构建与设备
+
+在 HCU Nightly (K8s) 选择 `hosts=vllm` 只运行 vLLM。选择 `sglang` 时不申请
+vLLM 构建和设备。定时或 `all` 运行时两边共用镜像配置，SGLang 标签解析失败只会
+阻断依赖该标签的任务。
+
+`vllm-build` 在构建池执行 L0 并编译一次。产物按运行 ID 和构建尝试号命名，保留
+7 天。各消费任务检出同一提交，核对 L0 提交、Git 树和 wheel 文件名及内容的 SHA256
+摘要后才安装。安装后校验包位置、Adapter 源码和 native 版本互锁。重试消费任务时
+使用原构建输出的产物名。产物过期需重新运行整个工作流。单包 release 布局仅运行
+vLLM L1，配对 wheel 的任务只在双包布局执行。
+
+| Nightly 任务 | 显式设备 | 覆盖 |
+|---|---|---|
+| `vllm-lane`、`vllm-l15` | 各用 0 | 宿主与上游算子 |
+| `vllm-l2` | 0 | 原有 TP1 四门。`vllm_l2_models` 只控制本任务 |
+| `vllm-comm` | 0,1 | 双卡通信和显式 DeepEP LL 桥接 |
+| `vllm-readiness`、`vllm-observe` | 各用 0 | 五类启动与小模型观察。默认 q25-05b，题集与基线按下文设置 |
+| `vllm-parallel` | 0,1 | 顺序启动 Qwen3-32B TP2、Qwen3-30B-A3B TP2 + EP2，各跑四门 |
+
+双卡模型清单为 `tests/manifests/vllm_parallel_models.json`。MoE 使用
+`--tensor-parallel-size 2 --enable-expert-parallel`，DP 为 1。保留命令、设备、
+服务日志和四门结果。这些证据验证所选配置下的服务行为，不能证明命中了特定的
+DeepEP 或 DeepGEMM 算子。可在已预留且空闲的两卡上复测：
+
+```bash
+python3 -m tools.hcu_ci_preflight --devices 0,1
+HCU_ADAPTER_HOST=none VLLM_PLUGINS=hcu_adapter python3 -m tools.vllm_model_suite \
+  --devices 0,1 --manifest tests/manifests/vllm_parallel_models.json --out results/vllm-parallel
+```
+
+新增的通信、就绪、观察与双卡模型任务先采用观察模式。只允许测试步骤失败后继续
+汇总，构建、下载、安装、设备检查和上传失败仍会使任务失败。见各任务
+`results/vllm-*/workflow-summary.json` 和飞书卡片。观察失败或缺少报告显示红色。
+安装后再次检查预留设备并创建全新的结果目录，两项均成功后才运行观察用例。
+双卡验收以 `tests/manifests/vllm_parallel_models.json` 为准，每个模型都必须提供
+`items` 判定和 G1–G4 明细。缺失或未通过的检查列在 `failed_checks` 中。
+飞书缺少独立的 `models` 输出时回读 `summary.models`，明细不完整或两份结果
+不一致时标红。手动 PR 扩展任务仍按原退出码判定。
 
 CPU 回归验证控制器、HTTP 替身和进程生命周期。设备算子、模型准确率及性能的通过证据须来自相应硬件运行。
 
@@ -104,7 +140,7 @@ Qwen3 MoE 的真实 L2 另揭示一处宿主资格差异：旧 Core 的 LL BF16 
 复用 vLLM 安装流程核验包来源及版本互锁。仅跑 vLLM 时无需解析 SGLang tag。
 双卡通信在四卡池显式使用 0,1，模型就绪和小模型观察各申请单卡。
 PR 的 vLLM 验证要求 L0 和构建检出相同提交。若两次检出之间 PR 有更新，任务会报错，需基于新提交重新运行。
-这些扩展任务只由手动入口选择，常规标签和 SGLang 车道保持原有测试范围。
+这些 PR 扩展任务也纳入 Nightly，常规 PR 标签和 SGLang 保持原有测试范围。
 
 也可在已准备好 vLLM、DTK、Adapter 和 native wheel 的环境执行脚本。使用调度器
 实际预留的物理卡号，输出目录必须是新目录。执行前检查设备，禁止自动换卡。
