@@ -396,6 +396,20 @@ def _rocr_physical_ids(mask: str) -> list[int]:
     return indices
 
 
+def _dense_triton_mla_fallback():
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    backend = AttentionBackendEnum.TRITON_MLA
+    if not backend.is_overridden():
+        # Core casts the prefix before projection even without DTK kernels.
+        from hcu_adapter.bridges.vllm_mla_prefill_dtype import (
+            install_w8a8_prefill_proj_dtype,
+        )
+
+        install_w8a8_prefill_proj_dtype()
+    return backend
+
+
 def _hcu_platform_class() -> type:
     """Build the official ROCm-derived platform only when vLLM requests it."""
     existing = globals().get("HcuPlatform")
@@ -529,6 +543,14 @@ def _hcu_platform_class() -> type:
                 parallel.worker_cls = cls._worker_selector(parallel.worker_cls, vllm_config)
 
         @classmethod
+        def support_deep_gemm(cls) -> bool:
+            # Only advertise the installed HCU grouped provider, not any
+            # importable deep_gemm package on the host.
+            from .vllm_deep_gemm import support_deep_gemm as _sdg
+
+            return _sdg()
+
+        @classmethod
         def get_kv_cache_config_builder_cls(cls, vllm_config) -> str:
             require_runtime_healthy()
             from .vllm_kv_cache import select_kv_cache_builder
@@ -545,6 +567,7 @@ def _hcu_platform_class() -> type:
             num_heads=None,
         ) -> str:
             require_runtime_healthy()
+            from hcu_adapter.infra import hcu_env
             from vllm.v1.attention.backends.registry import (
                 AttentionBackendEnum,
             )
@@ -559,6 +582,11 @@ def _hcu_platform_class() -> type:
             )
             if selected_backend is None and not (uses_mla or uses_sparse):
                 selected_backend = AttentionBackendEnum.TRITON_ATTN
+            if (uses_mla and not uses_sparse and selected_backend is None
+                    and not hcu_env.vllm_custom_ops_allowed()
+                    and attn_selector_config.kv_cache_dtype in (
+                        "auto", "float16", "bfloat16", "fp8", "fp8_e4m3")):
+                selected_backend = _dense_triton_mla_fallback()
             if selected_backend == AttentionBackendEnum.FLASH_ATTN:
                 _require_flash_capability()
                 # The owner publishes via vLLM's public backend registry.
@@ -576,9 +604,14 @@ def _hcu_platform_class() -> type:
                     ("gfx938", "fp8_e4m3"),
                 }
             ):
-                from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
+                if (not hcu_env.vllm_custom_ops_allowed()
+                        and attn_selector_config.kv_cache_dtype != "fp8_e5m2"):
+                    if not selected_backend.is_overridden():
+                        selected_backend = _dense_triton_mla_fallback()
+                else:
+                    from hcu_adapter.kernels.vllm_dense_flashmla_dtk import register_backend
 
-                register_backend(attn_selector_config.kv_cache_dtype)
+                    register_backend(attn_selector_config.kv_cache_dtype)
             if selected_backend == AttentionBackendEnum.FLASHMLA_SPARSE:
                 from hcu_adapter.bridges.vllm_sparse_flashmla import require_available
 
@@ -660,6 +693,10 @@ def hcu_runtime_plugin() -> None:
         # inherited by spawned/forked workers, not runtime enable/disable knobs.
         required_extensions = _required_names(_REQUIRED_EXTENSIONS)
         required_capabilities = _required_names(_REQUIRED_CAPABILITIES)
+        from hcu_adapter.infra import hcu_env
+
+        if not hcu_env.vllm_custom_ops_allowed():
+            LOG.info("VLLM_HCU_USE_CUSTOM_OPS=0: retaining upstream paths for optional vLLM operators")
         vllm_version = _ensure_vllm_compatible()
         _ensure_hcu_platform_selected()
         configure_vllm_hip_runtime_path()
@@ -667,6 +704,16 @@ def hcu_runtime_plugin() -> None:
         from hcu_adapter.bridges.vllm_tokenizer_aliases import install as install_tokenizer_aliases
 
         install_tokenizer_aliases()
+        from hcu_adapter.bridges import vllm_deep_gemm
+
+        # Register the DTK deep_gemm alias before any FP8/MoE path resolves it;
+        # vllm gates DeepGEMM on has_deep_gemm() plus the HCU platform override.
+        vllm_deep_gemm.install()
+        from hcu_adapter.bridges import vllm_deep_ep
+
+        # DeepEP: translate vllm's upstream deep_ep dispatch signature to the
+        # DTK fork (host-agnostic Buffer patch), for the MoE EP path.
+        vllm_deep_ep.install()
         from hcu_adapter.bridges.vllm_fp8 import install as install_fp8_fallback
 
         install_fp8_fallback()
