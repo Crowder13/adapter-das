@@ -4,6 +4,7 @@
 import torch
 import pytest
 from types import SimpleNamespace as NS
+from weakref import ref
 
 
 def test_prefill_can_delegate_bounded_full_result_without_compaction():
@@ -22,7 +23,8 @@ def test_prefill_can_delegate_bounded_full_result_without_compaction():
         return full
 
     class Windows:
-        def try_prefill(self, function, *args):
+        def try_prefill(self, function, *args, requires_single_chunk):
+            assert not requires_single_chunk
             calls.append('window')
             return function(*args)
 
@@ -53,7 +55,7 @@ def fixture(rows=2, budget=64, topk=None):
         cols = begin[:, None].long() + torch.arange(output.shape[1])
         output[offset:offset+len(scores)] = scores.gather(1, cols)
     prefill = make_prefill(provider, compact, budget, windows=windows)
-    def run(dcp_world_size=1, candidate_blocks=None, use_fp4_cache=False):
+    def run(dcp_world_size=1, candidate_blocks=None, use_fp4_cache=False, k_cache_prefix='layer'):
         scores = prefill((q, None), (keys, scale), weights, starts, ends, 4)
         return windows.top_k_per_row_prefill(scores, torch.zeros_like(starts), ends-starts)
     return windows, run, calls, starts, ends
@@ -78,11 +80,18 @@ def test_other_layouts_keep_compacted_scores(kwargs):
     assert windows.current.get() is None
 
 
-def test_full_window_can_reuse_the_compact_output_budget():
+@pytest.mark.parametrize('num_decodes,width', [(0, 8), (1, 4)])
+def test_only_pure_single_chunk_can_use_compact_output_budget(monkeypatch, num_decodes, width):
+    from vllm import forward_context
+
+    layer = NS(num_decodes=num_decodes, num_decode_tokens=num_decodes,
+               prefill=NS(chunks=[object()]))
+    monkeypatch.setattr(forward_context, 'get_forward_context',
+                        lambda: NS(attn_metadata={'layer': layer}))
     windows, run, calls, starts, ends = fixture(rows=4, budget=64)
-    result = windows.scope(run)()
-    assert result.shape == (4, 8)
-    assert calls[0][1] is starts and calls[0][2] is ends
+    assert windows.scope(run, str)().shape == (4, width)
+    assert torch.equal(calls[0][1], starts if not num_decodes else torch.zeros_like(starts))
+    assert torch.equal(calls[0][2], ends if not num_decodes else ends-starts)
 
 
 def test_budget_overflow_retains_bounded_compaction():
@@ -135,11 +144,12 @@ def test_wrong_logit_owner_is_rejected():
     assert windows.current.get() is None
 
 
-@pytest.mark.parametrize('budget,direct_rows', [(256, 8), (64, 4)])
-@pytest.mark.parametrize('rank,multiple_chunks', [(None, False), (0, True), (1, True), (2, True)])
-def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, rank, multiple_chunks):
+@pytest.mark.parametrize('budget', [256, 64])
+@pytest.mark.parametrize('rank,multiple_chunks', [(None, False), (None, True), (0, True), (1, True), (2, True)])
+def test_complete_native_prefill_body_uses_owned_windows(budget, rank, multiple_chunks, monkeypatch):
     """Execute Core's real loop, isolating device kernels and workspace leaves."""
     import inspect
+    from vllm import forward_context
     from vllm.model_executor.layers import sparse_attn_indexer as native
     from hcu_adapter.infra.native_namespace import bind_native
     from hcu_adapter.features.dsa.hy4_sparse_indexer import make_prefill, PrefillWindows
@@ -165,14 +175,22 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, ra
         num_prefills=2, num_prefill_tokens=6,
         prefill=NS(chunks=chunks, row_shard_sizes=None if rank is None else [2, 4, 0]))
     context = NS(attn_metadata={'layer': metadata}, cudagraph_runtime_mode=CUDAGraphMode.NONE)
+    monkeypatch.setattr(forward_context, 'get_forward_context', lambda: context)
     topk_calls = []
+    previous_logits = None
+    live_logit_bytes = []
     def topk(logits, begin, end, output, rows, stride0, stride1, count):
+        nonlocal previous_logits
+        previous_logits = ref(logits)
         topk_calls.append((logits.shape[1], begin.clone(), end.clone()))
         for row in range(rows):
             lo, hi = int(begin[row]), int(end[row])
             output[row] = logits[row, lo:hi].topk(count).indices.int()
     windows = PrefillWindows(NS(top_k_per_row_prefill=topk))
     def provider(query, k, sf, w, *args):
+        previous = None if previous_logits is None else previous_logits()
+        if previous is not None:
+            live_logit_bytes.append(previous.numel() * previous.element_size())
         return torch.einsum('mhd,nd->mhn', query.float(), k.float()).relu().mul(
             w[..., None]).sum(1).mul(sf.squeeze(-1))
     def compact(scores, output, begin, end, offset):
@@ -198,7 +216,7 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, ra
         'PrefillRowShard': CPUShard,
         'ops': windows})
     output = torch.full((6, 2), -99, dtype=torch.int32)
-    result = windows.scope(body)(torch.ones(6, 4), 'layer', torch.empty(0), q,
+    result = windows.scope(body, native._resolve_layer_name)(torch.ones(6, 4), 'layer', torch.empty(0), q,
         None, None, weights, 128, 'ue8m0', 2, 4, 8, 8, output, True,
         False, False, '')
     assert result is output
@@ -211,7 +229,7 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, ra
     for c in chunks:
         lo, hi = max(c.token_start, active[0]), min(c.token_end, active[1])
         if lo < hi:
-            width = 8 if hi-lo <= direct_rows else 4
+            width = 8 if (hi-lo)*8*4 <= budget else 4
             expected_calls.append((width, starts[lo:hi] if width == 8 else torch.zeros_like(starts[lo:hi]),
                                    ends[lo:hi] if width == 8 else ends[lo:hi]-starts[lo:hi]))
     assert len(topk_calls) == len(expected_calls)
@@ -220,5 +238,9 @@ def test_complete_native_prefill_body_uses_owned_windows(budget, direct_rows, ra
         assert torch.equal(call[1], expected_call[1])
         assert torch.equal(call[2], expected_call[2])
     assert exchanges == ([] if rank is None else [(*active, 2)])
+    if rank is None and multiple_chunks:
+        # The second allocation sees the prior Core result. At a 64-byte tile
+        # limit, each 96-byte full matrix must return a 48-byte compact result.
+        assert live_logit_bytes == ([96] if budget == 256 else [48, 48])
     assert windows.current.get() is None
     assert original.__globals__['ops'] is original_ops
