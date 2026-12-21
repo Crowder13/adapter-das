@@ -31,7 +31,9 @@ def _register(dispatch_key):
         if not hasattr(torch.ops._C, name):
             raise RuntimeError(f"GLM-5.2 DSA requires vLLM native {name}")
 
-    def prefill_logits(q, kv, weights, starts, ends):
+    def prefill_logits(q, kv, weights, starts, ends, *, provider_path=''):
+        if provider_path:
+            raise RuntimeError('GLM DSA cannot use a C4 prefill provider')
         keys, scales = kv
         # Keep Core's FP8 score math while bounding the per-head [H, Q, K]
         # intermediates independently of Core's reduced [Q, K] logits budget.
@@ -58,14 +60,10 @@ def _register(dispatch_key):
         return paged_logits(q[:, 0], cache, weights, lengths.reshape(-1), tables, max_model_len)
 
     source = inspect.unwrap(core.rocm_aiter_sparse_attn_indexer)
-    expected_source = (
-        "hidden_states", "k_cache_prefix", "kv_cache", "q_fp8", "k", "weights",
-        "quant_block_size", "scale_fmt", "topk_tokens", "head_dim", "max_model_len",
-        "total_seq_lens", "topk_indices_buffer", "skip_k_cache_insert", "compress_ratio",
-        "candidate_blocks", "candidate_block_size", "candidate_write",
-    )
-    if tuple(inspect.signature(source).parameters) != expected_source:
-        raise RuntimeError("GLM-5.2 DSA ROCm indexer ABI changed")
+    from hcu_adapter.features.dsa.sparse_indexer_abi import require_indexer_abi, require_prefill_abi
+
+    require_indexer_abi(source)
+    require_prefill_abi(core.rocm_fp8_mqa_logits)
     scorer_names = {"rocm_fp8_mqa_logits", "rocm_fp8_paged_mqa_logits"}
     if not scorer_names.issubset(source.__code__.co_names):
         raise RuntimeError("GLM-5.2 DSA ROCm indexer scoring calls changed")

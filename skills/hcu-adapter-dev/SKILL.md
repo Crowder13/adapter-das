@@ -5,6 +5,32 @@ description: hcu-sglang-adapter 仓库开发规约：算子垫片/影子库新�
 
 # hcu-sglang-adapter 开发规约
 
+## vLLM 0.33 K100_AI 回退
+
+复用 `export VLLM_HCU_USE_CUSTOM_OPS=0`，具体范围见 `docs/env-vars.md`。
+有官方替代的可选桥在加载 vendor 或重绑前检查 `hcu_env.vllm_custom_ops_allowed()`，
+不使用通用 `enabled()` 解析此跨仓布尔值。保留单算子快关、必要兼容层、
+显式 MoE、稀疏 MLA 与 E5M2 缓存契约，不改变硬件检测。测试必须包含总控关且
+子项强开、未设置与非法值；整机验收分进程运行默认与关闭两组，不用 CPU 结果代替。
+
+DeepSeek-R1-Distill-Llama-70B W8A8 的干净 Core 迁移先读
+[checkpoint 镜像别名](references/deepseek-llama70b-tokenizer-aliases.md)。
+优先扩展已有上游 checkpoint 选位，不全局替换 HF tokenizer 类，不改权重元数据。
+
+该模型的 gfx938 dense INT8 特性见
+[选择性迁移及 Graph/handle 边界](references/deepseek-llama70b-int8.md)。
+只带入已核对的 provider/调用链和回归。更新现有 PR 的主线基线时，保留上游
+已合入的 provider、生命周期和测试，不以旧模型验证结果替代合并后的运行时验收。
+
+DeepSeek V4 C4 的 TP8/DP1 与 TP1/DP8 路由、设备与缓存准入、共同 Core ABI
+契约见 [C4 共同准入](../../docs/frameworks/vllm033-c4-shared-admission.md)。
+非目标模型在读取拓扑前返回；两种拓扑保留各自 operator、工作区与编译身份。
+TP8 gfx938 仅在 Core 支持显式 provider 时使用 LightOp，否则与 gfx936 一样使用
+私有 TP 算子限制 Torch prefill 临时张量；DP8 独立使用 reduced workspace。
+不得伪装架构、全局开启 AITER 或改写共享 Core callable；沿用既有 kill switch。
+CPU 契约不是设备、Graph、并发或完整精度验收。各候选历史服务结果、截断与
+配套 Core/native 交付限制仍以本分支已有验证文档为准，不因本次修复自动转绿。
+
 vLLM 0.33 的 LL BF16 CuteDSL router kernel 只具备 CUDA 后端资格。旧 Core 的独立预热入口可能因 HCU 的 capability 和可导入的 CUDA 绑定包误选该 JIT。宿主兼容在 `bridges/vllm_cutedsl_router.py` 收口，只修正已核对函数的可用性，保留 cached callable aliases，不修改共享 vendor cache、全局设备能力或其他 warmup。未知/已修复接口保留 Core 原实现，真实 Qwen3 MoE FULL_AND_PIECEWISE 四门用于验收。
 
 vLLM 0.33 的 HCU Sleep 兼容逻辑位于 `bridges/vllm_sleep.py`，由 Adapter
@@ -20,7 +46,25 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## SGLang 1.0.0 的 Qwen4 解析器
+
+`--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
+
+BW1000 非量化 AITER EP：Qwen3-VL-30B-A3B-Instruct 为 EP2、128/64 专家、
+H2048/N768。BW1000 复测服务真实生成通过，HumanEval 0–99 为 97/100，
+请求错误和截断均为 0；这是文本子集实测，不代表多模态或 164 题成绩。
+MiniMax-M2.5 BF16 为 EP8、256/32 专家、H3072/N1536。
+真实生成通过，HumanEval 0–99 为 94/100（历史 95/100），请求错误 0、
+截断 5。即使请求 `enable_thinking=false`，100 题仍均有 reasoning。
+只验证显式 AITER、BF16 SiLU、top8、DP/PCP/SP=1 的原配方。复用 Core 的
+placement 和已有 `das_hcu_aiter_ep4` 注册入口，不维护第二份按 rank 缓存的掩码。
+Core 传入包含末尾哨兵的掩码长度。raw layout 查询及执行统一调用
+`_vendor_mask_size`：gfx936 只计真实专家，gfx938 EP4 保留哨兵。不要在
+模型准入层提前扣除哨兵。先跑 `tests/adapter/test_vllm_moe_aiter*.py`，再验证
+真实 top-k、无本地命中、变输入 Graph、服务及固定题集。历史隔离测试不是
+新分支验收；重复 ID 合成输入曾超阈值，不据此声称支持重复路由或 IPC 加载。
 
 迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
 [已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
@@ -339,6 +383,20 @@ tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、
 `vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
 不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
 
+vLLM 可选验收沿用上述文档及 `ci/vllm_extended.sh`。L1.6 用独立进程检查
+eager/graph 与捕获数，双卡显式 DeepEP LL 在两种总控下都保留 ABI 兼容，
+单项禁用须用可用的 DTK Buffer 验证原方法未变。模型升级用同一题集、设备和
+权重做观察对照，输出长度变化时不计算延迟比。真实任务只使用预留设备。
+Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
+单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
+单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
+`vllm-numerics` 的 CPU 参考使用隐藏设备的独立解释器，固定权重字节和输入，
+按各组自身生成的前缀对照。不要把独立 LightOp 探针命中计入模型调用。
+vLLM 的 Top20+尾部 TV 观察策略与共享 V1 分开报告。保留 V1 超限和原始
+logprob，开关间只对齐共同前缀，不能把 V2 通过解释为 V1 通过。
+`vllm-readiness` 要同时核对真实回放调用、变输入、交换槽位和重复请求。
+
+
 | 你要做的事 | 先读 |
 |---|---|
 | 新增/修改一个算子垫片或影子库 | `references/shadow-matrix.md` |
@@ -500,7 +558,10 @@ Large speculative unions must not serialize the full LRU and output plan on one
 GPU thread. Preserve exact oldest-first eviction, first-reference copy masks,
 duplicate cached-ID ordering and stable valid-front packing with block-uniform
 scans independent of subgroup width. Keep previously admitted LDS capacities;
-scan scratch that cannot fit uses a stream-owned device allocation. Reconcile
+scan scratch that cannot fit uses a stream-owned device allocation. Include the 4 x 2051
+QSA / 8256-slot changed-input Graph case. Benchmark scattered and sequential
+selections at BS8 and BS64 on the same card; report the resolver, transfers and
+model throughput separately. Reconcile
 Kineto Graph gaps with CUDA-event timings: a long resolver can be missing from
 the visible kernel table. Use the relative benchmark and changed-input Graph
 regressions in `tests/kernels/hisparse` before model performance/accuracy gates.
@@ -523,6 +584,15 @@ capture decorator and Core top-k/metadata, and reject foreign consumers. Check
 actual paged-provider signatures: the official Triton launcher has no vendor
 cache_layout keyword. Test native prefill, ragged MTP and changed-input Graph.
 
+### vLLM 0.33 strict preload
+
+See [stock Core and HCU IPC](../../docs/frameworks/vllm033-strict-preload.md).
+Keep the CLI spawn entry and the public unquantized OOT in Adapter. The
+optional Plugin owns the producer, loader, fingerprint, PLE transfer and
+engine-local scratch. Test the installed Core directly, including the original
+draft-routing helper and child plugin discovery. A patched Core from an older
+qualification cannot validate this route.
+
 ### GLM SlimQuant MTP packed-KV draft routing
 
 For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existing Core DeepSeekMTPModel on a private draft HF configuration copy. The platform DeepseekV32MTPModel uses an AMD-specific sparse reader that does not consume the packed 656-byte KV record (512 FP8 NoPE bytes, 16 scale bytes, 128 BF16 RoPE bytes). Preserving only MRV1 tuple recognition does not qualify the cache layout. Do not rewrite the tuple method, global registry or original shared HF config. Unknown draft architectures must fail before target config mutation. Main/draft cache and indexer metadata remain Core-owned.
@@ -530,3 +600,7 @@ For gfx936/gfx938 GLM DSA with FLASHMLA_SPARSE and fp8_ds_mla, select the existi
 Regression: tests/adapter/test_glm_flashmla_cpu.py exercises real configure, private config ownership, foreign-draft rejection and real Core MRV1 function body. With VLLM_TARGET_ROOT it audits the actual registry/source chain and the 99/100-page layout counterexamples. Each PR branch: 6 CPU tests passed against source snapshots from pinned Core6d95a597b8; also passed against official4ba787ec. This is a source/config contract check, not full live ModelRegistry/backend construction, HCU attention execution, Graph or model accuracy qualification. Rerun target service/MTP3 and HumanEval after deployment; prior model scores do not validate this changed draft route.
 
 GLM4 BF16 NN uses the existing synchronous post-model-load seam, not a new platform bridge. See [paired Plugin layout/rollback validation](../../docs/frameworks/vllm033-glm4-nn.md). The Adapter addition only registers the existing HCU_DISABLE_OPS key glm4_linear_nn.
+
+vLLM 0.33 自有 all-to-all provider 经
+[平台注册桥](../../docs/frameworks/vllm033-all2all-providers.md)接入。
+保留未注册后端的官方 communicator；具体传输实现属于 Plugin，不修改 Core。

@@ -51,6 +51,48 @@ def test_projection_matches_integer_reduction(m, g, k, n):
         torch.testing.assert_close(actual[:, :, cols], expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("m", [16, 17, 32, 33, 48, 49])
+@torch.inference_mode()
+def test_decode_projection_and_requantization_boundaries(m):
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, grouped_projection_quantized,
+    )
+    from lightop.quant import per_token_quant_int8
+
+    torch.manual_seed(109 + m)
+    g, k, n = 8, 4096, 1024
+    x = torch.randn((m, g, k), device="cuda", dtype=torch.bfloat16)
+    x[0].zero_()
+    weight = torch.randint(-128, 128, (g * n, k), device="cuda", dtype=torch.int8)
+    scales = torch.rand((g * n, 1), device="cuda") * 0.02
+    q, sx = per_token_quant_int8(x.flatten(0, 1))
+    q = q.reshape(m, g, 1, k).int()
+    # Check all channels by integer reduction. Bound the temporary product
+    # to 16 channels per group instead of materializing M x G x N x K.
+    acc = torch.cat([
+        (q * tile.int()).sum(-1, dtype=torch.int32)
+        for tile in weight.view(g, n, k).split(16, dim=1)
+    ], dim=-1)
+    reference = (acc.float() * sx.view(m, g, 1) * scales.view(g, n)).bfloat16()
+    result = grouped_projection(x, weight, scales)
+    torch.testing.assert_close(result, reference, atol=0, rtol=0)
+
+    fused = grouped_projection_quantized(x, weight, scales)
+    if m == 49:
+        assert fused is None
+        return
+    codes, scale = fused
+    values = result.flatten(1).float()
+    peak = values.abs().amax(dim=1, keepdim=True)
+    # Use FP32 division, not Python scalar / Tensor (reciprocal then
+    # multiply), which can move a half-integer across the rounding boundary.
+    limit = torch.full_like(peak, 127.0)
+    inv = torch.where(peak == 0, 0.0, limit / peak)
+    expected = (values * inv).round().clamp(-128, 127).to(torch.int8)
+    torch.testing.assert_close(codes, expected, atol=0, rtol=0)
+    torch.testing.assert_close(scale, peak / limit, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("m,g,k,n,padded", [
     (72, 3, 513, 129, False),
     (257, 8, 4096, 1024, False), (257, 8, 4096, 1024, True),

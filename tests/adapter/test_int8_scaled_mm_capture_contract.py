@@ -17,9 +17,11 @@ def runtime(monkeypatch):
     device = torch.device('cuda:1')
 
     def tensor(shape, dtype):
-        return NS(is_cuda=True, device=device, dtype=dtype, ndim=len(shape),
-                  shape=shape, is_contiguous=lambda: True,
-                  numel=lambda: shape[0], data_ptr=lambda: 1234)
+        t = NS(is_cuda=True, device=device, dtype=dtype, ndim=len(shape),
+               shape=shape, is_contiguous=lambda: True,
+               numel=lambda: shape[0], data_ptr=lambda: 1234)
+        t.resolve_neg = lambda: t
+        return t
 
     output = tensor((7, 192), torch.bfloat16)
     library = NS(hcu_int8_lt_run=Mock(return_value=1), plan_root='unused')
@@ -63,3 +65,32 @@ def test_offline_tuning_stays_forbidden_during_capture(runtime):
     with pytest.raises(RuntimeError, match='outside graph capture'):
         provider.try_scaled_mm(*runtime.args, tune=True)
     runtime.load.assert_not_called()
+
+
+def test_markov_query_never_loads_a_cold_library(runtime, monkeypatch):
+    from hcu_adapter.bridges import vllm_scaled_mm as bridge
+
+    device = runtime.args[0].device
+    monkeypatch.setattr(bridge, '_piecewise_capture_group', lambda: 23)
+    assert bridge._markov_uses_lt(8, device) is False
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    assert bridge._markov_uses_lt(8, device) is None
+    runtime.load.assert_not_called()
+    runtime.directory.assert_not_called()
+
+
+@pytest.mark.parametrize('result, expected', [(1, True), (0, False), (-1, None)])
+def test_markov_query_tracks_the_active_stream_and_capture_group(runtime, monkeypatch, result, expected):
+    from hcu_adapter.bridges import vllm_scaled_mm as bridge
+
+    runtime.cached()
+    device = runtime.args[0].device
+    query = runtime.library.hcu_int8_lt_route = Mock(return_value=result)
+    monkeypatch.setattr(bridge, '_piecewise_capture_group', lambda: 23)
+    assert bridge._markov_uses_lt(8, device) is expected
+    query.assert_called_once_with(8, 129280, 256, 9876, 23)
+    monkeypatch.setattr(torch.cuda, 'is_current_stream_capturing', lambda: False)
+    assert bridge._markov_uses_lt(8, device) is expected
+    query.assert_called_with(8, 129280, 256, 9876, 0)
+    runtime.library.hcu_int8_lt_run.assert_not_called()
+    runtime.directory.assert_not_called()

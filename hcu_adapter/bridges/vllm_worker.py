@@ -6,7 +6,9 @@
 from vllm.config import set_current_vllm_config
 from vllm.v1.worker.gpu_worker import Worker as OfficialWorker
 
-from hcu_adapter.bridges.vllm_mhc import check_graph_providers, prepare_weight_mutation
+from hcu_adapter.bridges.vllm_mhc import (
+    check_graph_providers, finish_weight_mutation, prepare_weight_mutation,
+)
 from hcu_adapter.bridges.vllm_model_load import dispatch_model_mutation, dispatch_post_model_load
 
 from hcu_adapter.features.dsv41.v41_fp8_indexer import check_graph_fp4_provider
@@ -87,7 +89,10 @@ class Worker(OfficialWorker):
             _check_optimized_owners()
             dispatch_model_mutation(self, operation="reload_weights", role="target")
             prepare_weight_mutation(self.vllm_config)
-            return super().reload_weights(*args, **kwargs)
+            try:
+                return super().reload_weights(*args, **kwargs)
+            finally:
+                finish_weight_mutation(self.vllm_config)
 
     def _start_weight_update(self, is_draft: bool = False) -> None:
         with set_current_vllm_config(self.vllm_config):
@@ -97,4 +102,58 @@ class Worker(OfficialWorker):
                 role="draft" if is_draft else "target",
             )
             prepare_weight_mutation(self.vllm_config)
-            return super()._start_weight_update(is_draft=is_draft)
+            super()._start_weight_update(is_draft=is_draft)
+            # Core has selected the target (possibly draft) and set up reload.
+            # Keep its bound hook: Core resets engine.model on errors and finish.
+            model = getattr(self.weight_transfer_engine, "model", None)
+            hook = getattr(model, "_hcu_ple_weight_update", None)
+            self._ple_update = hook
+            if hook is not None:
+                try:
+                    hook("start")
+                except BaseException:
+                    self._abort_ple_update()
+                    raise
+
+    def _abort_ple_update(self):
+        hook, self._ple_update = self._ple_update, None
+        try:
+            hook("abort")
+        finally:
+            # Core already resets the target on receive errors, but not on
+            # errors before finish or while finalizing layerwise reload.
+            if self._weight_update_active:
+                self._weight_update_active = False
+                self.weight_transfer_engine.reset_weight_update_target()
+                if self._weight_update_is_draft:
+                    from vllm.model_executor.layers.quantization.online.lm_head import (
+                        restore_quantized_lm_heads,
+                    )
+                    if (draft := self.get_draft_model()) is not None:
+                        restore_quantized_lm_heads(draft, refresh=False)
+
+    def update_weights(self, update_info: dict | list[dict]) -> None:
+        try:
+            return super().update_weights(update_info)
+        except BaseException:
+            if getattr(self, "_ple_update", None) is not None:
+                self._abort_ple_update()
+            raise
+
+    def finish_weight_update(self) -> None:
+        with set_current_vllm_config(self.vllm_config):
+            hook = getattr(self, "_ple_update", None)
+            try:
+                if hook is not None:
+                    self.weight_transfer_engine.drain_pending()
+                    hook("validate")
+                super().finish_weight_update()
+                if hook is not None:
+                    hook("end")
+                    self._ple_update = None
+            except BaseException:
+                if hook is not None:
+                    self._abort_ple_update()
+                raise
+            finally:
+                finish_weight_mutation(self.vllm_config)

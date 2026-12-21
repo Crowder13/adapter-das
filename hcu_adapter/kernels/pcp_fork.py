@@ -29,6 +29,7 @@ MODE_VARIABLE = 'HCU_VLLM_PCP_IMPL'
 ATTENTION_VARIABLE = 'VLLM_HCU_DSV41_PCP_ATTENTION'
 OP_NAME = 'vllm_pcp'
 Q_ROPE_OP = 'vllm_pcp_q_rope'
+_PCP_QUERY_TILE_ROWS = 256
 
 _lock = threading.RLock()
 _reference = None
@@ -223,6 +224,17 @@ def _forward_context():
     from vllm.forward_context import get_forward_context
 
     return get_forward_context()
+
+
+def _matches_active_attn_metadata(attn_metadata):
+    try:
+        context = _forward_context()
+    except AssertionError:
+        return True
+    if context is None:
+        return True
+    current = getattr(context, "attn_metadata", None)
+    return current is None or attn_metadata is current
 
 
 def bound_reference():
@@ -523,6 +535,9 @@ def build_classes():
                 """Optional eager overlap stream supplied by the owning runner."""
                 return None
 
+            def _pcp_short_extends_are_prefill(self, attn_metadata):
+                return False
+
             def _prepare_and_attn(self, hidden_states, qr, kv, qr_scale,
                                   kv_score, indexer_weights, positions, attn_out):
                 prepare = super()._prepare_and_attn
@@ -573,6 +588,20 @@ def build_classes():
                     if token is not None:
                         _pending_pcp_kv.reset(token)
 
+            def _packed_query(self, q, kv, positions, swa):
+                cache = self.swa_cache_layer.kv_cache
+                pad_to = (
+                    0 if self.accepts_unnormed_unroped_query
+                    and self.n_local_heads == self.padded_heads else self.padded_heads
+                )
+                out = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
+                    q, kv, cache.view(cache.shape[0], -1), swa.slot_mapping[:0],
+                    positions, self.rotary_emb.cos_sin_cache, pad_to, self.eps,
+                    swa.block_size, False, self.kv_mxfp8, not self.accepts_unnormed_unroped_query,
+                    self.accepts_unnormed_unroped_query,
+                )
+                return q if pad_to == 0 else out
+
             def _insert_prefetched_packed_kv(self, q, kv, positions, swa, cache_kv):
                 # Same two packed-cache operations as Core PCP: commit all
                 # cache rows, then prepare only the rank-local query rows.
@@ -582,17 +611,7 @@ def build_classes():
                     cache_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
                     cos_sin, swa.block_size, None, self.kv_mxfp8,
                 )
-                pad_to = (
-                    0 if self.accepts_unnormed_unroped_query
-                    and self.n_local_heads == self.padded_heads else self.padded_heads
-                )
-                out = torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert(
-                    q, kv, cache.view(cache.shape[0], -1), swa.slot_mapping[:0],
-                    positions, cos_sin, pad_to, self.eps, swa.block_size, False,
-                    self.kv_mxfp8, not self.accepts_unnormed_unroped_query,
-                    self.accepts_unnormed_unroped_query,
-                )
-                return q if pad_to == 0 else out
+                return self._packed_query(q, kv, positions, swa)
 
             def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
                 if _q_rope_failure is not None:
@@ -633,16 +652,38 @@ def build_classes():
 
                 swa = attn_metadata.get(self.swa_cache_layer.prefix)
                 cache = self.swa_cache_layer.kv_cache
-                if (swa is None or swa.num_prefill_tokens <= 0 or swa.num_decode_tokens
+                if (swa is None or swa.num_prefill_tokens < 0
+                        or (swa.num_prefill_tokens == 0 and swa.num_decode_tokens)
                         or swa.cache_slot_mapping is None or swa.cache_positions is None
                         or cache.dtype != torch.uint8 or cache.ndim != 3
-                        or cache.shape[-1] != 584):
+                        or cache.shape[-1] != 584
+                        or (swa.num_decode_tokens and (
+                            not _matches_active_attn_metadata(attn_metadata)
+                            or not self._pcp_short_extends_are_prefill(attn_metadata)
+                            or q.shape[0] <= _PCP_QUERY_TILE_ROWS or q.shape[0] != kv.shape[0]
+                        ))):
                     return native(q, kv, positions, attn_metadata)
 
                 cos_sin = self.rotary_emb.cos_sin_cache
-                rotate = self._prepare_q_rope(q, positions, cos_sin)
-                if rotate is None:
-                    return native(q, kv, positions, attn_metadata)
+                rotate = None
+                if swa.num_prefill_tokens:
+                    rotate = self._prepare_q_rope(q, positions, cos_sin)
+                    if rotate is None:
+                        return native(q, kv, positions, attn_metadata)
+                else:
+                    # Empty PCP8 replay ranks still receive and insert all KV.
+                    # forward_mqa zeros every output row without reading q.
+                    if (q.shape != (257, 64, 512) or not q.is_cuda
+                            or q.dtype != torch.bfloat16 or self.training
+                            or swa.cache_slot_mapping.numel() != 8 * q.shape[0]
+                            or torch.compiler.is_compiling()
+                            or torch.cuda.is_current_stream_capturing()):
+                        return native(q, kv, positions, attn_metadata)
+                    metadata = _forward_context().attn_metadata
+                    local = (metadata.get(self.swa_cache_layer.prefix)
+                             if isinstance(metadata, dict) else None)
+                    if local is None or local.num_prefill_tokens or local.num_decode_tokens:
+                        return native(q, kv, positions, attn_metadata)
 
                 from vllm.distributed import get_pcp_group
 
@@ -653,7 +694,29 @@ def build_classes():
                     gathered_kv, cache, swa.cache_slot_mapping, swa.cache_positions,
                     cos_sin, swa.block_size, None, self.kv_mxfp8,
                 )
-                rotate()
+                if swa.num_decode_tokens:
+                    from vllm.logger import init_logger
+
+                    short_extend = getattr(self._prepare_q_rope, "short_extend", None)
+                    if (short_extend is not None and _matches_active_attn_metadata(attn_metadata)
+                            and q.shape[1] == 64
+                            and q.shape[0] <= 32768 and swa.num_decode_tokens > 0
+                            # The Triton kernel reads positions for every physical row.
+                            and swa.num_decode_tokens + swa.num_prefill_tokens == q.shape[0]):
+                        short_extend(q, positions, cos_sin)
+                        init_logger("vllm.hcu_adapter.pcp_fork").info_once(
+                            "AX160 short prefill: packed-equivalent in-place Q RoPE"
+                        )
+                        return q
+                    for start in range(0, q.shape[0], _PCP_QUERY_TILE_ROWS):
+                        rows = slice(start, start + _PCP_QUERY_TILE_ROWS)
+                        q[rows].copy_(self._packed_query(q[rows], kv[rows], positions[rows], swa))
+                    init_logger("vllm.hcu_adapter.pcp_fork").info_once(
+                        "PCP short prefill: bounded native Q RoPE, tile rows=%d",
+                        _PCP_QUERY_TILE_ROWS,
+                    )
+                elif rotate is not None:
+                    rotate()
                 return q
 
             def forward_mqa(self, q, kv, positions, output):
@@ -671,6 +734,17 @@ def build_classes():
                 # Collectives already ran during preparation, including on empty ranks.
                 # AMD inverse RoPE sees only initialized, actual local query rows.
                 output[count:].zero_()
+                if (count and count == output.shape[0] and not swa.num_decodes
+                        and not swa.num_decode_tokens
+                        and getattr(self, "_hcu_flashmla_prefill_storage_swap", False)):
+                    from .mla_sparse_prefill_dtk import (
+                        can_swap_prefill_output, zero_copy_output_scope,
+                    )
+                    if can_swap_prefill_output(output):
+                        # Native inverse RoPE reads this Tensor after prefill.
+                        # Keep its identity so it sees the replacement storage.
+                        with zero_copy_output_scope(output):
+                            return forward_mqa_impl(self, q, kv, positions, output)
                 if count:
                     return forward_mqa_impl(
                         self, q[:count], kv[:count], positions[:count], output[:count]

@@ -399,7 +399,7 @@ def test_graph_handle_budget_and_release_without_intervening_eager():
 def _check_graph_handle_budget():
     import gc
     import time
-    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route, try_scaled_mm
     args = _inputs(29, 160, 240)
     stream = torch.cuda.Stream()
     # Leave a prewarmed donor reserve available even when all 128 live graph
@@ -412,6 +412,7 @@ def _check_graph_handle_budget():
     reserve.synchronize()
     graphs = [_capture_scaled_mm(stream, *args)[0] for _ in range(128)]
     with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert current_lt_route(29, 160, 240, args[0].device) is False
         assert try_scaled_mm(*args) is None
     for graph in graphs:
         graph.reset()
@@ -590,3 +591,317 @@ def test_offline_plan_reloads_and_unknown_names_fall_back(tmp_path, monkeypatch)
     plans[0].write_text('unknown solution name\n')
     _independent(fresh(), *args)
     assert plans[0].read_text() == 'unknown solution name\n'
+
+
+def test_shared_capture_group_retains_second_graph_after_first_destroyed():
+    _run_with_fresh_stream_cache(_check_shared_capture_group_two_graphs)
+
+
+@torch.inference_mode()
+def _check_shared_capture_group_two_graphs():
+    import gc
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    args_a = _inputs(29, 160, 240)
+    args_b = _inputs(31, 160, 240)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert try_scaled_mm(*args_a) is not None
+        assert try_scaled_mm(*args_b) is not None
+    stream.synchronize()
+
+    # Use raw HIP stream capture/instantiation so graph A is destroyed while
+    # exec A stays alive, allowing graph B to potentially reuse graph A's hipGraph_t.
+    hip = ctypes.CDLL('libamdhip64.so')
+    hip.hipStreamBeginCapture.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    hip.hipStreamEndCapture.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    hip.hipGraphInstantiate.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    hip.hipGraphLaunch.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    hip.hipGraphDestroy.argtypes = [ctypes.c_void_p]
+    hip.hipGraphExecDestroy.argtypes = [ctypes.c_void_p]
+
+    raw_stream = ctypes.c_void_p(stream.cuda_stream)
+    graph_a = ctypes.c_void_p()
+    exec_a = ctypes.c_void_p()
+    with torch.cuda.stream(stream):
+        assert hip.hipStreamBeginCapture(raw_stream, 0) == 0
+        out_a = try_scaled_mm(*args_a, capture_group=1)
+        assert out_a is not None
+        assert hip.hipStreamEndCapture(raw_stream, ctypes.byref(graph_a)) == 0
+    assert hip.hipGraphInstantiate(ctypes.byref(exec_a), graph_a, None, None, 0) == 0
+    assert hip.hipGraphDestroy(graph_a) == 0
+
+    graph_b = ctypes.c_void_p()
+    exec_b = ctypes.c_void_p()
+    with torch.cuda.stream(stream):
+        assert hip.hipStreamBeginCapture(raw_stream, 0) == 0
+        out_b = try_scaled_mm(*args_b, capture_group=1)
+        assert out_b is not None
+        assert hip.hipStreamEndCapture(raw_stream, ctypes.byref(graph_b)) == 0
+    assert hip.hipGraphInstantiate(ctypes.byref(exec_b), graph_b, None, None, 0) == 0
+    assert hip.hipGraphDestroy(graph_b) == 0
+
+    # Destroy exec A first: if graph B skipped attaching its own user-object
+    # token (e.g. because graph_b reused graph_a's pointer), its shared handle
+    # would be retired and potentially borrowed while exec B replays.
+    assert hip.hipGraphExecDestroy(exec_a) == 0
+    gc.collect()
+    stream.synchronize()
+
+    # Enqueue both mutations on the replay stream. A preceding synchronize
+    # cannot order future writes on the default stream against hipGraphLaunch.
+    try:
+        for _ in range(3):
+            with torch.cuda.stream(stream):
+                args_b[0].random_(-8, 9)
+                args_b[2].mul_(0.5)
+                assert hip.hipGraphLaunch(exec_b, raw_stream) == 0
+            stream.synchronize()
+            _independent(out_b, *args_b)
+    finally:
+        assert hip.hipGraphExecDestroy(exec_b) == 0
+
+    # Also verify standard PyTorch CUDAGraph A -> destroy A -> capture B -> replay B.
+    g_a = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a, stream=stream):
+        p_a = try_scaled_mm(*args_a, capture_group=1)
+        assert p_a is not None
+    g_b = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_b, stream=stream):
+        p_b = try_scaled_mm(*args_b, capture_group=1)
+        assert p_b is not None
+    g_a.reset()
+    del g_a
+    gc.collect()
+    for _ in range(3):
+        with torch.cuda.stream(stream):
+            args_b[0].random_(-8, 9)
+            args_b[2].mul_(2)
+            g_b.replay()
+        stream.synchronize()
+        _independent(p_b, *args_b)
+
+
+@torch.inference_mode()
+def test_markov_noncontiguous_anchor_and_argmax_validation():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import (
+        fused_int8_markov_argmax,
+        fused_int8_markov_greedy,
+    )
+
+    torch.manual_seed(77)
+    m, n_spec, v, k = 4, 3, 512, 256
+    w1 = torch.randn((v, k), device="cuda", dtype=torch.bfloat16)
+    w2_q = torch.randint(-8, 9, (v, k), device="cuda", dtype=torch.int8)
+    w2_s = torch.rand((v, 1), device="cuda", dtype=torch.float32) * 0.05
+    base_logits = torch.randn((m, n_spec, v), device="cuda", dtype=torch.bfloat16)
+    full_anchors = torch.arange(m * 2, device="cuda", dtype=torch.int64) * 13 % v
+    strided_anchors = full_anchors[::2]
+    assert not strided_anchors.is_contiguous()
+
+    got_strided = fused_int8_markov_greedy(w1, w2_q, w2_s, base_logits, strided_anchors)
+    got_contig = fused_int8_markov_greedy(w1, w2_q, w2_s, base_logits, strided_anchors.contiguous())
+    assert torch.equal(got_strided, got_contig)
+
+    q_embed = torch.randint(-8, 9, (m, k), device="cuda", dtype=torch.int8)
+    s_embed = torch.rand((m,), device="cuda", dtype=torch.float32) * 0.05
+    base_2d = base_logits[:, 0]
+    expected = (
+        base_2d.float()
+        + ((q_embed.float() @ w2_q.float().t()) * s_embed[:, None] * w2_s.view(1, -1)).bfloat16().float()
+    ).bfloat16().argmax(dim=-1)
+    got_argmax = fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s, base_logits=base_2d)
+    assert torch.equal(got_argmax, expected)
+
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s[:-1])
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed[:-1], w2_s)
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed, w2_q, s_embed, w2_s, base_logits=base_2d.t())
+    with pytest.raises(ValueError):
+        fused_int8_markov_argmax(q_embed.float(), w2_q, s_embed, w2_s)
+
+
+@torch.inference_mode()
+def test_markov_argmax_reads_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_argmax
+
+    q = torch.zeros((1, 256), device="cuda", dtype=torch.int8)
+    w = torch.zeros((128, 256), device="cuda", dtype=torch.int8)
+    sq = torch.ones(1, device="cuda")
+    sw = torch.ones(128, device="cuda")
+    base = torch.ones((1, 128), device="cuda", dtype=torch.bfloat16)
+    base[0, :2] = torch.tensor([2., 0.], device="cuda")
+    neg = torch._neg_view(base)
+    assert fused_int8_markov_argmax(q, w, sq, sw, base_logits=neg).item() == 1
+
+    q[:, 0] = 1
+    w[0, 0], w[1, 0] = 2, -1
+    for i in range(4):
+        args = [q, w, sq, sw]
+        args[i] = torch._neg_view(args[i])
+        assert fused_int8_markov_argmax(*args).item() == 1
+
+
+@torch.inference_mode()
+def test_markov_greedy_reads_and_writes_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import fused_int8_markov_greedy
+
+    w1 = torch.zeros((128, 256), device="cuda", dtype=torch.bfloat16)
+    w1[:, 0] = 1
+    w2 = torch.zeros_like(w1, dtype=torch.int8)
+    w2[0, 0], w2[1, 0] = 2, -1
+    scales = torch.ones(128, device="cuda")
+    base = torch.zeros((2, 3, 128), device="cuda", dtype=torch.bfloat16)
+    base[:, :, 2] = -8
+    anchor = torch.zeros(2, device="cuda", dtype=torch.int64)
+    for i in range(4):
+        args = [w1, w2, scales, base, anchor]
+        args[i] = torch._neg_view(args[i])
+        raw = torch.full((2, 5), -9, device="cuda", dtype=torch.int64)
+        out = torch._neg_view(raw[:, :3])
+        assert fused_int8_markov_greedy(*args, out=out) is out
+        expected = 2 if i == 3 else 1
+        assert out.eq(expected).all() and raw[:, :3].eq(-expected).all()
+        assert raw[:, 3:].eq(-9).all()
+
+    # Logical ID 1 reads a different embedding than ID 0.
+    w1[1, 0] = -1
+    neg_ids = torch._neg_view(torch.full_like(anchor, -1))
+    assert fused_int8_markov_greedy(w1, w2, scales, base, neg_ids).eq(1).all()
+    with pytest.raises(ValueError, match="output"):
+        fused_int8_markov_greedy(w1, w2, scales, base, anchor, out=raw[:1, :3].expand(2, -1))
+
+
+@torch.inference_mode()
+def test_grouped_and_lt_read_logical_negative_views():
+    from hcu_adapter.kernels.dsv41_grouped_int8_triton import (
+        grouped_projection, grouped_projection_quantized,
+    )
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import try_scaled_mm
+
+    x = torch.ones((2, 8, 4096), device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones((8192, 4096), device="cuda", dtype=torch.int8)
+    scale = torch.ones((8192, 1), device="cuda")
+    for i in range(3):
+        args = [x, weight, scale]
+        args[i] = torch._neg_view(args[i])
+        assert grouped_projection(*args).eq(-4096).all()
+        q, s = grouped_projection_quantized(*args)
+        assert q.eq(-127).all() and s.gt(0).all()
+
+    a = torch.ones((4, 512), device="cuda", dtype=torch.int8)
+    w = torch.ones((512, 512), device="cuda", dtype=torch.int8)
+    sa = torch.ones((4, 1), device="cuda")
+    sw = torch.ones((512, 1), device="cuda")
+    for i in range(4):
+        args = [a, w, sa, sw]
+        args[i] = torch._neg_view(args[i])
+        assert try_scaled_mm(*args).eq(-512).all()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two devices")
+@torch.inference_mode()
+def test_markov_and_projections_capture_on_input_stream():
+    from hcu_adapter.kernels import dsv41_grouped_int8_triton as grouped
+    from hcu_adapter.kernels import dsv41_int8_markov_triton as markov
+
+    stream = torch.cuda.Stream(device=1)
+    with torch.cuda.stream(stream):
+        x = torch.ones((128, 8, 4096), device="cuda", dtype=torch.bfloat16)
+        w = torch.ones((8192, 4096), device="cuda", dtype=torch.int8)
+        s = torch.ones((8192, 1), device="cuda")
+        emb = torch.zeros((128, 256), device="cuda", dtype=torch.bfloat16)
+        w2 = torch.zeros_like(emb, dtype=torch.int8)
+        scales = torch.ones(128, device="cuda")
+        base = torch.zeros((2, 3, 128), device="cuda", dtype=torch.bfloat16)
+        ids = torch.zeros(2, device="cuda", dtype=torch.int64)
+
+        def run():
+            with torch.cuda.device(0):
+                tokens = markov.fused_int8_markov_greedy(emb, w2, scales, base, ids)
+                first = markov.fused_int8_markov_argmax(
+                    w2[:2], w2, scales[:2], scales, base_logits=base[:, 0])
+                proj = grouped.grouped_projection(x[:2], w, s)
+                q, _ = grouped.grouped_projection_quantized(x[:2], w, s)
+                prefill = grouped.try_grouped_projection(x, w, s)
+                assert torch.cuda.current_device() == 0
+                return tokens, first, proj, q, prefill
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            tokens, first, proj, q, prefill = run()
+        for index, sign in [(5, -1), (9, 1)]:
+            base.zero_()
+            base[:, :, index] = 1
+            x.fill_(sign)
+            graph.replay()
+            assert tokens.eq(index).all() and first.eq(index).all()
+            assert proj.eq(sign * 4096).all() and q.eq(sign * 127).all()
+            if prefill is not None:
+                assert prefill.eq(sign * 4096).all()
+
+
+def test_markov_lt_route_uses_warmed_plans_without_reserving_handles():
+    _run_with_fresh_stream_cache(_check_markov_lt_route)
+
+
+@torch.inference_mode()
+def _check_markov_lt_route():
+    from hcu_adapter.kernels.int8_scaled_mm_cpp import current_lt_route, try_scaled_mm
+
+    shape = (8, 129280, 256)
+    args = _inputs(*shape)
+    device = args[0].device
+    stream = torch.cuda.Stream()
+    assert current_lt_route(*shape, device) is None
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream):
+        assert current_lt_route(*shape, device) is False
+        assert try_scaled_mm(*args) is None
+    expected = try_scaled_mm(*args)
+    assert expected is not None and current_lt_route(*shape, device) is True
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        assert current_lt_route(*shape, device) is None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        # A fresh auxiliary stream can borrow a warmed plan during capture.
+        for group in range(129):
+            assert current_lt_route(*shape, device, capture_group=group) is True
+        actual = try_scaled_mm(*args, capture_group=7)
+        assert actual is not None
+        assert current_lt_route(*shape, device, capture_group=7) is True
+    graph.replay()
+    assert torch.equal(actual, expected)
+
+
+@torch.inference_mode()
+def test_markov_greedy_matches_each_providers_bf16_tie_break():
+    from hcu_adapter.kernels.dsv41_int8_markov_triton import (
+        fused_int8_markov_argmax, fused_int8_markov_greedy,
+    )
+
+    w1 = torch.ones((128, 256), device='cuda', dtype=torch.bfloat16)
+    w2 = torch.zeros_like(w1, dtype=torch.int8)
+    w2[1, 0] = 1
+    scales = torch.ones(128, device='cuda')
+    scales[1] = 1.12109375
+    base = torch.zeros((2, 3, 128), device='cuda', dtype=torch.bfloat16)
+    base[:, :, 1] = -1.1171875
+    anchor = torch.zeros(2, device='cuda', dtype=torch.int64)
+    # (127 * (1/127)) * sw rounds to 1.125 in BF16. Combining scales
+    # first rounds to 1.1171875, tying channel zero on every step.
+    args = (w1, w2, scales, base, anchor)
+    q = torch.full((2, 256), 127, device='cuda', dtype=torch.int8)
+    sa = torch.full((2, 1), 1 / 127, device='cuda')
+    for kwargs, expected in (({}, 1), ({'scales_first': True}, 0)):
+        tokens = fused_int8_markov_greedy(*args, **kwargs)
+        one = fused_int8_markov_argmax(q, w2, sa, scales, base_logits=base[:, 0], **kwargs)
+        assert tokens.eq(expected).all()
+        assert torch.equal(one, tokens[:, 0])
