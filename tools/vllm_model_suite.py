@@ -61,13 +61,18 @@ def free_port():
 
 
 def server_argv(case, path, port, model_name):
-    return ["vllm", "serve", str(path), "--served-model-name", model_name,
-            "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
-            "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
-            "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
-            "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
-            "--enable-prefix-caching", "--compilation-config",
-            '{"cudagraph_mode":"FULL_AND_PIECEWISE"}']
+    command = [
+        "vllm", "serve", str(path), "--served-model-name", model_name,
+        "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
+        "--tensor-parallel-size", str(case["tp"]), "--dtype", "bfloat16",
+        "--gpu-memory-utilization", "0.80", "--max-model-len", "8192",
+        "--max-num-batched-tokens", "8192", "--max-num-seqs", "4",
+        "--enable-prefix-caching", "--compilation-config",
+        '{"cudagraph_mode":"FULL_AND_PIECEWISE"}',
+    ]
+    if case.get("enable_expert_parallel"):
+        command.append("--enable-expert-parallel")
+    return command
 
 
 class OwnedServer:
@@ -133,7 +138,7 @@ def chat(base, name, prompt):
 
 
 def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=None,
-             _command_builder=server_argv):
+             _command_builder=server_argv, observe=False, baseline=None, gsm8k=None):
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     result = {"id": case["id"], "gates": dict.fromkeys(GATES, "FAIL"), "verdict": "FAIL",
@@ -149,6 +154,7 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
         require_free_port(port)
         name = "ci-" + case["id"] + "-" + uuid.uuid4().hex
         command = _command_builder(case, path, port, name)
+        result.update(tp=case["tp"], enable_expert_parallel=case.get("enable_expert_parallel", False))
         result.update(command=command, model_path=str(path), devices=devices[:case["tp"]], served_model_name=name,
                       model_config_sha256=hashlib.sha256((path/"config.json").read_bytes()).hexdigest())
         visibility = ",".join(map(str, devices[:case["tp"]]))
@@ -177,9 +183,37 @@ def run_case(case, model_root, output, *, devices, startup_timeout=1500, port=No
                     result["gates"][gate] = "PASS" if judge(response) else "FAIL"
                 except (OSError, ValueError, TypeError) as exc:
                     result.setdefault("errors", {})[gate] = str(exc)
+            if observe:
+                from tools import vllm_observation
+
+                result["custom_ops"] = os.environ.get("VLLM_HCU_USE_CUSTOM_OPS")
+
+                def ask(prompt):
+                    response = chat(base, name, prompt)
+                    return completion_text(response), response["usage"]
+
+                try:
+                    result["observation"] = vllm_observation.observe(ask)
+                    if gsm8k is not None:
+                        def complete(prompt):
+                            response = http_json(base, "/v1/completions", {
+                                "model": name, "prompt": prompt, "max_tokens": 512,
+                                "temperature": 0, "add_special_tokens": False,
+                            }, timeout=600)
+                            return response["choices"][0]
+
+                        result["observation"]["gsm8k"] = vllm_observation.gsm8k(gsm8k, complete)
+                except (OSError, ValueError, TypeError, KeyError, IndexError, ZeroDivisionError) as exc:
+                    result["observation_error"] = str(exc)
             if server.process.poll() is not None:
                 raise SuiteError("server exited before validation finished")
         result["verdict"] = "PASS" if all(state == "PASS" for state in result["gates"].values()) else "FAIL"
+        if observe and baseline is not None and "observation_error" not in result:
+            try:
+                previous = json.loads((baseline / case["id"] / "result.json").read_text())
+                result["comparison"] = vllm_observation.compare(previous, result)
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                result["observation_error"] = str(exc)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result["error"] = str(exc)
     finally:
@@ -197,8 +231,11 @@ def load_models(path):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", mid) or mid in ids:
             raise SuiteError("invalid or duplicate model id")
         parts = Path(path)
-        if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or not isinstance(tp, int) or not 1 <= tp <= 8:
+        if not path or parts.is_absolute() or ".." in parts.parts or "\\" in path or type(tp) is not int or not 1 <= tp <= 8:
             raise SuiteError(f"invalid local checkpoint or TP: {mid}")
+        ep = model.get("enable_expert_parallel", False)
+        if type(ep) is not bool or (ep and tp < 2):
+            raise SuiteError(f"invalid expert parallel settings: {mid}")
         ids.add(mid)
     return data["models"]
 
@@ -211,12 +248,20 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, default=Path("results/vllm-l2"))
     parser.add_argument("--devices", default="0")
     parser.add_argument("--startup-timeout", type=int, default=1500)
+    parser.add_argument("--observe", action="store_true", help="record accuracy and latency canaries")
+    parser.add_argument("--baseline", type=Path, help="previous observation output directory")
+    parser.add_argument("--gsm8k", type=Path, help="local main/test JSONL for --observe")
     args = parser.parse_args(argv)
+    if args.gsm8k and not args.observe:
+        parser.error("--gsm8k requires --observe")
+    if args.baseline and (not args.observe or args.baseline.resolve() == args.out.resolve()):
+        parser.error("--baseline requires --observe and a separate previous output directory")
     cases = load_models(args.manifest)
     ids = args.models or [case["id"] for case in cases]
     if len(ids) != len(set(ids)) or set(ids) - {case["id"] for case in cases}:
         parser.error("unknown or duplicate model ids")
-    if not re.fullmatch(r"\d+(,\d+)*", args.devices) or len(set(args.devices.split(','))) != len(args.devices.split(',')):
+    if (not re.fullmatch(r"(?:0|[1-9]\d*)(?:,(?:0|[1-9]\d*))*", args.devices)
+            or len(set(args.devices.split(','))) != len(args.devices.split(','))):
         parser.error("devices must be unique explicit numeric IDs")
     devices = list(map(int, args.devices.split(',')))
     summary = {"framework": "vllm", "layer": "L2", "models": {}, "items": {}, "verdict": "FAIL"}
@@ -224,7 +269,13 @@ def main(argv=None):
         summary["packages"] = {key: importlib.metadata.version(key) for key in ("vllm", "hcu-adapter", "torch")}
         for mid in ids:
             case = next(case for case in cases if case["id"] == mid)
-            result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout)
+            result = run_case(case, args.model_root, args.out/mid, devices=devices, startup_timeout=args.startup_timeout,
+                              observe=args.observe, baseline=args.baseline, gsm8k=args.gsm8k)
+            if args.observe:
+                recorded = "observation" in result and "observation_error" not in result
+                status = "RECORDED" if recorded else "FAIL"
+                summary.setdefault("observations", {})[mid] = status
+                print(f"VLLM-OBSERVE: {mid} {status}", flush=True)
             summary["models"][mid] = result["gates"]
             summary["items"][mid] = result["verdict"]
             print(f"VLLM-L2: {mid} {result['verdict']}", flush=True)
@@ -232,6 +283,9 @@ def main(argv=None):
     except (OSError, ValueError, importlib.metadata.PackageNotFoundError) as exc:
         summary["error"] = str(exc)
     finally:
+        # Missing observation evidence fails the job while keeping L2 items intact.
+        if args.observe and any(summary.get("observations", {}).get(mid) != "RECORDED" for mid in ids):
+            summary["verdict"] = "FAIL"
         write_json(args.out/"summary.json", summary)
     return int(summary["verdict"] != "PASS")
 

@@ -57,11 +57,15 @@ def test_metadata_ranges(monkeypatch, field, offset, direct):
         dst.fill_(11)
 
     ns = dict(torch=torch, os=os, select_topk_candidates=lambda *args, **kw: object(),
-              _unsorted_indices=_Launch(lambda x, cand, limit, idx, pitch, **kw: idx.zero_()),
+              _order_wide_top512=_Launch(lambda x, cand, limit, idx, pitch, **kw: idx.zero_()),
               _values512=_Launch(lambda x, idx, values, pitch, **kw: values.zero_()),
               _emit512=_Launch(emit), finish_topk=finish)
     select = _load(ns, 'indexer_prefill_wide_topk_triton.py', 'select_wide_prefill_topk')
-    assert select(torch.zeros(rows, width), starts, lengths, out)
+    # Exercise the CUDA-only dispatcher using real CPU storage for alias checks.
+    data = torch.zeros(rows, width)
+    assert not select(data, starts, lengths, out)
+    logits = MagicMock(wraps=data, shape=data.shape, ndim=2, device=data.device, is_cuda=True)
+    assert select(logits, starts, lengths, out)
     assert calls == ['direct' if direct else 'temporary']
     assert (out == 11).all()
 
@@ -96,8 +100,9 @@ def test_launch_device_and_restoration(monkeypatch):
     api.empty.side_effect = tensor
     ns = dict(torch=api, os=os, triton=SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y),
               _supported_device=lambda i: i == 1,
-              _topk_live_scores=record('scores'), _unsorted_indices=record('order'),
+              _topk_live_scores=record('scores'), _order_wide_top512=record('order'),
               _values512=record('values'), _emit512=record('emit'))
+    _load(ns, 'indexer_topk_lightop.py', '_validate_candidates_inputs')
     _load(ns, 'indexer_topk_lightop.py', 'select_topk_candidates')
     select = _load(ns, 'indexer_prefill_wide_topk_triton.py', 'select_wide_prefill_topk')
     x = tensor((128, 65536), 'float')
@@ -108,5 +113,6 @@ def test_launch_device_and_restoration(monkeypatch):
     monkeypatch.setitem(sys.modules, 'lightop.fuse_topk_transform', provider)
     monkeypatch.setenv('HCU_DSV41_PREFILL_TOP512', '1')
     assert select(x, s, e, tensor((128, 512), 'int'))
+    x.new_empty.return_value.sort.assert_called_once_with(dim=1, descending=True, stable=True)
     assert current == [0]
     assert calls == [(name, 1) for name in ('scores', 'native', 'order', 'values', 'emit')]

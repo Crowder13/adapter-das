@@ -46,7 +46,25 @@ staging 和显式异步 HIP 方向，选择性唤醒必须保留尚未恢复的�
 路由到 triton / vendor / torch 三档实现，并对全部出口 API 做统一质量验证**。
 "adapter 测试全绿 ⇒ 官方 sglang 无大问题" 是本仓库的验收标准。
 
+## SGLang 1.0.0 的 Qwen4 解析器
+
+`--reasoning-parser auto --tool-call-parser auto` 由 `bridges/sglang_qwen4_parsers.py` 按模型配置或官方 Jinja 模板识别。调度进程和 HTTP worker 各自注册检测器，OpenAI Chat 请求保留推理和工具边界。不要按权重目录名匹配。升级宿主时用 `tests/adapter/test_sglang_qwen4_parsers.py` 核对原生注册、导入顺序和流式解析。
+
 ## vLLM 0.33 MiniMax / GLM 迁移案例
+
+BW1000 非量化 AITER EP：Qwen3-VL-30B-A3B-Instruct 为 EP2、128/64 专家、
+H2048/N768。BW1000 复测服务真实生成通过，HumanEval 0–99 为 97/100，
+请求错误和截断均为 0；这是文本子集实测，不代表多模态或 164 题成绩。
+MiniMax-M2.5 BF16 为 EP8、256/32 专家、H3072/N1536。
+真实生成通过，HumanEval 0–99 为 94/100（历史 95/100），请求错误 0、
+截断 5。即使请求 `enable_thinking=false`，100 题仍均有 reasoning。
+只验证显式 AITER、BF16 SiLU、top8、DP/PCP/SP=1 的原配方。复用 Core 的
+placement 和已有 `das_hcu_aiter_ep4` 注册入口，不维护第二份按 rank 缓存的掩码。
+Core 传入包含末尾哨兵的掩码长度。raw layout 查询及执行统一调用
+`_vendor_mask_size`：gfx936 只计真实专家，gfx938 EP4 保留哨兵。不要在
+模型准入层提前扣除哨兵。先跑 `tests/adapter/test_vllm_moe_aiter*.py`，再验证
+真实 top-k、无本地命中、变输入 Graph、服务及固定题集。历史隔离测试不是
+新分支验收；重复 ID 合成输入曾超阈值，不据此声称支持重复路由或 IPC 加载。
 
 迁移 MiniMax-M3、MiniMax-M2.5 Channel INT8 或 GLM-5.3 Channel FP8 时，先读
 [已验证模型的迁移方法与边界](references/validated-model-ports-v033.md)。
@@ -364,6 +382,20 @@ tests/fixtures，运行时仍加载已安装 DTK Core；记录并校验版本、
 指纹。空选择、漂移、超时和非预期 skip 不得报 PASS。L2 使用本次拥有的
 `vllm serve` 进程组与唯一模型名，不能接管已有服务或全局 kill；锚点 smoke
 不替代 HumanEval/GPQA，CPU 回归不替代 Graph 或设备数值。
+
+vLLM 可选验收沿用上述文档及 `ci/vllm_extended.sh`。L1.6 用独立进程检查
+eager/graph 与捕获数，双卡显式 DeepEP LL 在两种总控下都保留 ABI 兼容，
+单项禁用须用可用的 DTK Buffer 验证原方法未变。模型升级用同一题集、设备和
+权重做观察对照，输出长度变化时不计算延迟比。真实任务只使用预留设备。
+Nightly 的 vLLM 任务复用本次 `vllm-build` 产物，安装前校验提交、树和 wheel 摘要。
+单卡 L2 与 `vllm_parallel_models.json` 中的 TP2 / EP2 分开验收。双卡用例不降级为
+单卡。新增观察任务的失败与缺失结果必须在报告和通知中可见。详见上述 CI 文档。
+`vllm-numerics` 的 CPU 参考使用隐藏设备的独立解释器，固定权重字节和输入，
+按各组自身生成的前缀对照。不要把独立 LightOp 探针命中计入模型调用。
+vLLM 的 Top20+尾部 TV 观察策略与共享 V1 分开报告。保留 V1 超限和原始
+logprob，开关间只对齐共同前缀，不能把 V2 通过解释为 V1 通过。
+`vllm-readiness` 要同时核对真实回放调用、变输入、交换槽位和重复请求。
+
 
 | 你要做的事 | 先读 |
 |---|---|

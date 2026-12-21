@@ -1,8 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """Restore the multiblock torch Top512 ordering after native candidate selection."""
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -12,7 +10,7 @@ from .indexer_topk_post_triton import finish_topk
 
 
 @triton.jit(do_not_specialize=['row_stride'])
-def _unsorted_indices(logits, candidates, lengths, output, row_stride):
+def _order_wide_top512(logits, candidates, lengths, output, row_stride):
     row = tl.program_id(0).to(tl.int64)
     lane = tl.arange(0, 1024)
     idx = tl.load(candidates + row * 1024 + lane)
@@ -101,25 +99,33 @@ def _emit512(Values, Idx, Perm, Starts, Ends, Out):
     tl.store(Out + k, tl.where(invalid, -1, idx - start))
 
 
-def select_wide_prefill_topk(logits, starts, lengths, out):
-    if logits.ndim != 2:
+def select_wide_prefill_topk(logits, starts, lengths, out, *, bounded=True):
+    import os
+
+    if logits.ndim != 2 or not logits.is_cuda:
         return False
     rows, width = logits.shape
-    if (rows < 128 or not 32768 < width < 2**31 or out.shape != (rows, 512)
+    if (rows < 2 or not 32768 < width < 2**31 or out.shape != (rows, 512)
             or out.dtype != torch.int32 or out.device != logits.device or out.is_neg()
             or lengths.shape != (rows,) or lengths.dtype != torch.int32
-            or lengths.device != logits.device or not lengths.is_contiguous() or lengths.is_neg()):
+            or lengths.device != logits.device or not lengths.is_contiguous()
+            or lengths.is_neg()):
         return False
-    # Guard native candidate selection and the initial Triton reorder as well
-    # as the final reads and stores. Non-CUDA inputs are declined by the selector.
-    with torch.cuda.device(logits.device if logits.is_cuda else -1):
-        bounded = lengths.clamp(0, width)
-        candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=bounded)
+    with torch.cuda.device(logits.device):
+        # Native ragged TopK trusts these device lengths. Use absolute candidates
+        # here and translate against starts exactly once during output.
+        scan_lengths = (lengths.clamp(0, width) if bounded
+                        else torch.full((rows,), width, dtype=torch.int32, device=logits.device))
+        # LightOp need not prefer low column IDs at a tied cutoff. Over-select
+        # so a tie spanning the entire candidate set can be repaired from logits.
+        candidates = select_topk_candidates(logits, starts, lengths, 1024, valid_lengths=scan_lengths)
         if candidates is None:
             return False
         idx = torch.empty((rows, 512), dtype=torch.int64, device=logits.device)
-        _unsorted_indices[(rows,)](logits, candidates, bounded, idx, logits.stride(0), num_warps=8)
-        direct = out.is_contiguous() and os.getenv("HCU_DSV41_PREFILL_TOP512") == "1"
+        _order_wide_top512[(rows,)](logits, candidates, scan_lengths, idx, logits.stride(0), num_warps=8)
+        # Keep direct writes within the original large, bounded prefill path.
+        direct = (bounded and rows >= 128 and out.is_contiguous()
+                  and os.getenv("HCU_DSV41_PREFILL_TOP512") == "1")
         if direct:
             # The selector validated contiguous int32 metadata. A row may
             # otherwise overwrite another program's start or end before it loads.
@@ -136,7 +142,7 @@ def select_wide_prefill_topk(logits, starts, lengths, out):
         else:
             values = logits.gather(1, idx.clamp_min(0)).masked_fill_(idx < 0, -float('inf'))
         # Both paths must use the same sort and tie handling.
-        scores, permutation = values.sort(dim=1, descending=True)
+        scores, permutation = values.sort(dim=1, descending=True, stable=True)
         if direct:
             _emit512[(rows,)](scores, idx, permutation, starts, lengths, out, num_warps=4)
             return True
