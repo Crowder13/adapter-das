@@ -720,6 +720,7 @@ def install() -> bool:
             declarations, runtime = _declare_aiter(
                 mhc, kernels, ir, backend, provider, split_k, mega,
                 mega_provider=mega_provider, mega_requires_pcp=mega_requires_pcp)
+            runtime.architecture = detected.architecture
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused',
                      'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post',
                      'hcu_adapter_mhc_boundary','hcu_adapter_mhc_boundary_pre')
