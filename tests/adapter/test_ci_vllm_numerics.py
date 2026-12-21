@@ -12,7 +12,12 @@ from ci import feishu_notify as notify
 from ci.vllm_numerics_report import MODES, STEPS, complete
 from tools import checkpoint_accuracy as accuracy
 from tools import vllm_numerics as suite
-from tools.vllm_numerics_worker import SWITCH, extract
+from tools.vllm_numerics_worker import (
+    SWITCH,
+    _check_quantization,
+    _probe_input,
+    extract,
+)
 from tools.vllm_readiness import check_replay
 
 
@@ -162,6 +167,36 @@ def test_no_credit_for_missing_stale_or_malformed_evidence():
             suite.evaluate(cases, bad, lambda p, t: ref)
 
 
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e4m3fnuz"])
+def test_quant_probe_requires_platform_dtype_and_per_row_scales(dtype):
+    import torch
+
+    dtype = getattr(torch, dtype)
+    limit = torch.finfo(dtype).max
+    floor = 1 / (limit * 512)
+    fp8 = SimpleNamespace(_FP8_DTYPE=dtype, _FP8_MAX=limit, _FP8_MIN_SCALING_FACTOR=floor)
+    x = _probe_input("cpu")
+    scales = torch.tensor([[0.5], [1.0], [2.0]]) / limit
+    q = (x.float() / scales).to(dtype)
+    _check_quantization(x, q, scales, fp8)
+
+    broadcast = scales.max().expand_as(scales).clone()
+    global_q = (x.float() / broadcast).to(dtype)
+    # The original reconstruction-only test accepts this per-tensor result.
+    torch.testing.assert_close(global_q.float() * broadcast, x.float(), atol=0.002, rtol=0.07)
+    with pytest.raises(AssertionError):
+        _check_quantization(x, global_q, broadcast, fp8)
+    with pytest.raises(AssertionError):
+        _check_quantization(x, (-q.float()).to(dtype), -scales, fp8)
+    with pytest.raises(AssertionError):
+        _check_quantization(x, q.float()[[1, 0, 2]].to(dtype), scales, fp8)
+    with pytest.raises(ValueError, match="expected"):
+        _check_quantization(x, q.float().to(torch.float8_e5m2), scales, fp8)
+
+    zeros = torch.zeros_like(x)
+    _check_quantization(zeros, zeros.to(dtype), torch.full_like(scales, floor), fp8)
+
+
 def test_switch_off_leak_and_silent_fallback_are_rejected():
     _, runs, _ = evidence()
     runs["0"]["quant_probe"]["lightop_hits"] = 1
@@ -175,7 +210,7 @@ def test_card_does_not_accept_partial_evidence():
     cases, runs, ref = evidence()
     items, metrics, _ = suite.evaluate(cases, runs, lambda p, t: ref)
     good = {"items": items, "metrics": metrics, "verdict": "PASS"}
-    for change in ("none", "missing", "bad-count", "no-op", "leak", "nan"):
+    for change in ("none", "missing", "bad-count", "no-op", "leak", "nan", "over-limit"):
         report = deepcopy(good)
         if change == "missing":
             del report["items"]["provider-0"]
@@ -185,6 +220,8 @@ def test_card_does_not_accept_partial_evidence():
             report["metrics"]["1"]["operators"] = 0
         if change == "leak":
             report["metrics"]["0"]["hits"] = 1
+        if change == "over-limit":
+            report["metrics"]["default"]["jsd"] = 0.1
         if change == "nan":
             report["metrics"]["1"]["jsd"] = float("nan")
         needs = {"vllm-numerics": {"result": "success", "outputs": {"summary": json.dumps(report)}}}

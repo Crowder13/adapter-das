@@ -85,6 +85,45 @@ class WorkflowTests(unittest.TestCase):
                                       text=True, timeout=10)
         return dict(line.split("=", 1) for line in raw.splitlines())
 
+    def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
+        from ci.vllm_numerics_report import MODES, POSITIONS
+        from tools.checkpoint_accuracy import POLICY
+
+        steps = self.validation_steps()
+        suite = "vllm-numerics"
+        for jsd, decision, expected, color in (
+            (POLICY["max_top20_tail_jsd"], "PASS", "PASS", "green"),
+            (0.1, "PASS", "FAIL", "red"),
+            (0.1, "FAIL", "FAIL", "red"),
+        ):
+            with self.subTest(jsd=jsd, decision=decision), tempfile.TemporaryDirectory() as temp:
+                items = {f"{k}-{m}": "PASS" for m in MODES for k in ("fp32", "provider")}
+                items["fp32-1"] = decision
+                metrics = {
+                    m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
+                        "jsd": 0, "hits": int(m != "0")}
+                    for m in MODES
+                }
+                metrics["1"]["jsd"] = jsd
+                report = {"items": items, "metrics": metrics, "verdict": decision}
+                folder = Path(temp) / "results" / suite
+                folder.mkdir(parents=True)
+                (folder / "summary.json").write_text(json.dumps(report))
+                outputs = self.summarize(steps, temp, suite, "success")
+                summary = json.loads(outputs["summary"])
+                self.assertEqual(summary["verdict"], expected)
+                if decision == expected:
+                    self.assertEqual(summary["metrics"], metrics)
+                needs = {suite: {"result": "success", "outputs": outputs}}
+                env = dict(os.environ, NEEDS_JSON=json.dumps(needs), FEISHU_WEBHOOK="", FEISHU_SIGN_SECRET="")
+                raw = subprocess.check_output(
+                    [sys.executable, "-I", "-X", "utf8", str(ROOT / "ci/feishu_notify.py")],
+                    cwd=temp, env=env, encoding="utf-8", timeout=10,
+                )
+                self.assertEqual(json.loads(raw)["card"]["header"]["template"], color)
+                if decision == "FAIL":
+                    self.assertIn("最大 JSD 0.1", raw)
+
     @unittest.skipUnless(shutil.which("bash"), "workflow requires Bash")
     def test_only_probe_failures_are_optional_after_install(self):
         from ci import feishu_notify as notify

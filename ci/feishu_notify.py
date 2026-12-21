@@ -25,13 +25,14 @@ import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 if __name__ == "__main__" and not __package__:
-    import vllm_numerics_report as numerics
-    import vllm_parallel_report as parallel
-else:
-    from ci import vllm_numerics_report as numerics
-    from ci import vllm_parallel_report as parallel
+    # The nightly job runs this file directly. Reports share policy with tools/.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ci import vllm_numerics_report as numerics
+from ci import vllm_parallel_report as parallel
 
 JOBS = [
     ("l15", "L1.5 SGLang 上游门禁"),

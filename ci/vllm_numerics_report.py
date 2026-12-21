@@ -4,6 +4,8 @@
 
 import math
 
+from tools.checkpoint_accuracy import POLICY
+
 MODES = ("0", "1", "default")
 STEPS = 4
 POSITIONS = 6 * STEPS
@@ -36,6 +38,8 @@ def complete(report):
             or not math.isfinite(row["jsd"])
             or not 0 <= row["jsd"] <= 1
         ):
+            return False
+        if items[f"fp32-{mode}"] == "PASS" and row["jsd"] > POLICY["max_top20_tail_jsd"]:
             return False
         hits = row.get("hits")
         if hits is not None and (type(hits) is not int or hits < 0):

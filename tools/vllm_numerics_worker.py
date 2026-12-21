@@ -44,25 +44,40 @@ def extract(request, case):
     return {"label": case["label"], "token_ids": ids, "top20": rows}
 
 
+def _probe_input(device):
+    import torch
+
+    # Distinct shapes survive per-row normalization, exposing swapped FP8 rows.
+    ramp = torch.linspace(-1, 1, 1024, device=device, dtype=torch.float32)
+    middle = ramp.sign() * (0.25 + 0.75 * ramp.abs())
+    return torch.stack((0.5 * ramp, middle, -2 * ramp.roll(257))).bfloat16()
+
+
+def _check_quantization(x, q, scale, fp8):
+    import torch
+
+    if q.shape != x.shape or scale.shape != (x.shape[0], 1):
+        raise ValueError("invalid per-token FP8 shape")
+    if q.dtype != fp8._FP8_DTYPE:
+        raise ValueError(f"expected {fp8._FP8_DTYPE}, got {q.dtype}")
+    # Reconstruction alone cannot distinguish a broadcast per-tensor scale.
+    amax = x.float().abs().amax(dim=-1, keepdim=True)
+    expected = (amax / fp8._FP8_MAX).clamp_min(fp8._FP8_MIN_SCALING_FACTOR)
+    torch.testing.assert_close(scale, expected, atol=0, rtol=1e-5)
+    torch.testing.assert_close(q.float() * scale.float(), x.float(), atol=0.002, rtol=0.07)
+
+
 def quant_probe():
     """Exercise the real bridge separately from BF16 model traffic."""
-    import torch
-    from vllm.model_executor.layers.quantization.input_quant_fp8 import (
-        GroupShape,
-        QuantFP8,
-    )
+    from vllm.model_executor.layers.quantization import input_quant_fp8 as fp8
 
     from hcu_adapter.bridges import vllm_input_quant_lightop as bridge
 
-    quant = QuantFP8(static=False, group_shape=GroupShape.PER_TOKEN, compile_native=False)
+    quant = fp8.QuantFP8(static=False, group_shape=fp8.GroupShape.PER_TOKEN, compile_native=False)
+    x = _probe_input("cuda")
     before = Counter(bridge._COUNTS)
-    # Distinct signed rows make stale scales and row permutations visible.
-    x = torch.linspace(-1, 1, 1024, device="cuda")[None, :]
-    x = (x * torch.tensor([0.5, 1.0, -2.0], device=x.device)[:, None]).bfloat16()
-    q, scale = quant.forward_cuda(x)
-    if q.shape != x.shape or scale.shape != (3, 1) or not str(q.dtype).startswith("torch.float8_"):
-        raise ValueError("invalid per-token FP8 shape")
-    torch.testing.assert_close(q.float() * scale.float(), x.float(), atol=0.002, rtol=0.07)
+    q, scale = quant.forward_cuda(x.clone())
+    _check_quantization(x, q, scale, fp8)
     delta = Counter(bridge._COUNTS) - before
     return {
         "lightop_hits": delta.pop("hit", 0),
