@@ -239,6 +239,12 @@ _VERIFY_REQUIRED = frozenset((
 _VERIFY_UNSUPPORTED = (
     "cache_ring", "match_cutedsl_decode", "replayssm_rawv", "replayssm_rawk",
     "replayssm_g", "replayssm_beta", "ring_indices",
+    # sglang v1.0.1: input-dtype beta rounding and the lossless verify tuple
+    # ring (u/k/g stores the AITER kernel does not make). Both are off by
+    # default and the default path is v1.0.0's; a caller that asks for either
+    # keeps the upstream kernel.
+    "round_beta_to_input_dtype", "u_states_buffer", "k_states_buffer",
+    "g_states_buffer",
 )
 
 

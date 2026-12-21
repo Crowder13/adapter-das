@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 """CPU routing contracts for automatic GDN AITER verify selection."""
+import ast
 import inspect
 import math
 import os
@@ -116,6 +117,74 @@ def test_unsupported_contract_keeps_upstream(change):
     p.update(change)
     assert fn(**p) == "upstream"
     assert [x[0] for x in ns["calls"]] == ["upstream"]
+
+
+_V101_EXTRA = (", round_beta_to_input_dtype=False, u_states_buffer=None,"
+               " k_states_buffer=None, g_states_buffer=None")
+_V101_FEATURES = ("round_beta_to_input_dtype", "u_states_buffer",
+                  "k_states_buffer", "g_states_buffer")
+
+
+# sglang v1.0.1 adds an input-dtype beta rounding and the lossless verify
+# tuple ring (nightly 50525379004: the explicit aiter policy refused to
+# install, 88 errors in test_gdn_verify_aiter.py). The AITER kernel
+# implements neither: at their defaults the vendor serves the call, and a
+# caller that asks for one keeps the upstream kernel.
+@pytest.mark.parametrize("feature, value", [
+    ("round_beta_to_input_dtype", True),
+    ("u_states_buffer", TensorMetadata((16, 4, 24, 128))),
+    ("k_states_buffer", TensorMetadata((16, 4, 24, 128))),
+    ("g_states_buffer", TensorMetadata((16, 4, 24))),
+])
+def test_v1_0_1_optional_features_keep_upstream(feature, value):
+    ns, vendor = faces(_V101_EXTRA)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    p = inputs()
+    p[feature] = value
+    assert fn(**p) == "upstream"
+    assert [x[0] for x in ns["calls"]] == ["upstream"]
+
+
+def test_v1_0_1_defaults_take_the_vendor_and_forward_nothing_new():
+    ns, vendor = faces(_V101_EXTRA)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    assert fn(**inputs()) == "aiter"
+    call = ns["calls"][-1][1]
+    assert not any(name in call for name in _V101_FEATURES)
+
+
+_PARAMETER_NAMES = tuple(
+    name.split("=")[0].strip()
+    for name in PARAMETERS.replace("\n", " ").split(",") if name.strip()
+)
+
+
+@pytest.mark.skipif(not os.environ.get("HCU_TEST_SGLANG_TREE"),
+                    reason="set HCU_TEST_SGLANG_TREE to a checkout of an upstream tag")
+def test_the_real_tree_verify_face_is_fully_reviewed():
+    """The verify face of HCU_TEST_SGLANG_TREE binds without an 'unreviewed
+    parameter' refusal and serves the default contract."""
+    path = (Path(os.environ["HCU_TEST_SGLANG_TREE"]) / "python/sglang/kernels/ops"
+            / "attention/linear/fused_sigmoid_gating_recurrent.py")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    function = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == "fused_sigmoid_gating_delta_rule_update")
+    arguments = function.args
+    names = [arg.arg for arg in arguments.args]
+    assert names[:len(_PARAMETER_NAMES)] == list(_PARAMETER_NAMES)
+    assert not arguments.kwonlyargs
+    first_default = len(names) - len(arguments.defaults)
+    extra = "".join(
+        ", %s=%s" % (arg.arg, ast.unparse(default))
+        for arg, default in zip(
+            arguments.args[len(_PARAMETER_NAMES):],
+            arguments.defaults[len(_PARAMETER_NAMES) - first_default:],
+        )
+    )
+    ns, vendor = faces(extra)
+    fn = bridge._bind_target_verify_aiter(ns["face"], vendor["vendor"], TORCH)
+    assert fn(**inputs()) == "aiter"
 
 
 def test_provider_failure_is_not_retried_after_possible_write():
