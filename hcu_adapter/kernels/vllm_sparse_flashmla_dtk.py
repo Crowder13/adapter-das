@@ -15,6 +15,32 @@ from copy import copy
 from hcu_adapter.infra.native_namespace import bind_native
 
 
+def _glm5next_packed_nope(cfg, architecture):
+    """Core pads the absent RoPE slot for packed KV and the DTK D576 reader."""
+    import torch
+
+    from hcu_adapter.infra.hcu_env import vllm_custom_ops_allowed
+
+    model = getattr(cfg, 'model_config', None)
+    text = getattr(model, 'hf_text_config', None)
+    if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
+        return False
+    parallel = cfg.parallel_config
+    attention = cfg.attention_config
+    return (
+        vllm_custom_ops_allowed()
+        and getattr(attention.backend, 'name', attention.backend) == 'FLASHMLA_SPARSE'
+        and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+        and model.dtype == torch.bfloat16 and cfg.speculative_config is None
+        and attention.hisparse_config is None
+        and parallel.tensor_parallel_size == 8
+        and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
+        and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+        and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)
+        and (text.index_kpool, text.index_head_dim, text.index_topk) == (4, 128, 2048)
+    )
+
+
 def sparse_entry(provider):
     """Older DTK providers lack Core's optional destination-buffer argument."""
     def sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
@@ -191,6 +217,15 @@ def build_backend(vendor):
     class HcuSparseFlashMLABackend(NativeBackend):
         @classmethod
         def get_supported_head_sizes(cls):
+            from vllm.config import get_current_vllm_config_or_none
+
+            from hcu_adapter.bridges.vllm import detect_hcu
+
+            cfg = get_current_vllm_config_or_none()
+            if (getattr(getattr(cfg, 'cache_config', None), 'cache_dtype', None) == 'fp8_ds_mla'
+                    and 512 in super().get_supported_head_sizes()
+                    and _glm5next_packed_nope(cfg, detect_hcu().architecture)):
+                return [576, 512]
             return [576]
 
         @staticmethod

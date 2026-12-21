@@ -9,6 +9,44 @@ import torch
 from hcu_adapter.kernels import vllm_sparse_flashmla_dtk as kernel
 
 
+@pytest.mark.parametrize('ep', [False, True])
+def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
+    from hcu_adapter.infra import hcu_env
+
+    ns = SimpleNamespace
+    text = ns(model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
+              num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128)
+    parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
+                  prefill_context_parallel_size=1, decode_context_parallel_size=1,
+                  enable_expert_parallel=ep)
+    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16),
+             parallel_config=parallel, speculative_config=None,
+             cache_config=ns(cache_dtype='fp8_ds_mla'),
+             attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None))
+    enabled = kernel._glm5next_packed_nope
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
+    assert enabled(cfg, 'gfx936')
+    assert not enabled(None, 'gfx936')
+    assert not enabled(cfg, 'gfx938')
+    for obj, attr, value in (
+        (text, 'model_type', 'glm_moe_dsa'), (text, 'qk_rope_head_dim', 64),
+        (text, 'kv_lora_rank', 448), (text, 'index_topk', 1024),
+        (text, 'index_kpool', 1), (text, 'num_attention_heads', 128),
+        (cfg.model_config, 'dtype', torch.float16), (cfg, 'speculative_config', object()),
+        (parallel, 'tensor_parallel_size', 4), (parallel, 'data_parallel_size', 2),
+        (parallel, 'prefill_context_parallel_size', 2),
+        (parallel, 'decode_context_parallel_size', 2), (parallel, 'pipeline_parallel_size', 2),
+        (cfg.cache_config, 'cache_dtype', 'bfloat16'),
+        (cfg.cache_config, 'cache_dtype', 'fp8_e5m2'),
+        (cfg.attention_config, 'backend', None), (cfg.attention_config, 'hisparse_config', object()),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, attr, value)
+            assert not enabled(cfg, 'gfx936'), attr
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: False)
+    assert not enabled(cfg, 'gfx936')
+
+
 def vendor_sparse(q, kv, indices, sm_scale, d_v=512, attn_sink=None,
                   topk_length=None):
     return q[..., :d_v] + 1, 'maximum', 'lse'
