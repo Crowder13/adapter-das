@@ -118,7 +118,8 @@ def job_results(needs):
 
 def overall(results, needs=None):
     # observe affects job exit status, never the meaning of recorded failures.
-    for value in (needs or {}).values():
+    v1_failure = False
+    for jid, value in (needs or {}).items():
         outputs = value.get("outputs", {})
         for key in ("summary", "models"):
             try:
@@ -130,6 +131,8 @@ def overall(results, needs=None):
             items = artifact.get("items", {})
             if artifact.get("verdict") == "FAIL" or (isinstance(items, dict) and "FAIL" in items.values()):
                 return "存在失败", "red"
+            if jid == "vllm-numerics" and key == "summary" and numerics.complete(artifact):
+                v1_failure = any(m["v1"] == "FAIL" for m in artifact["metrics"].values())
             if key == "models" and any(isinstance(gates, dict) and "FAIL" in gates.values()
                                        for gates in artifact.values()):
                 return "存在失败", "red"
@@ -141,6 +144,8 @@ def overall(results, needs=None):
     if "failure" in states or "cancelled" in states:
         return "存在失败", "red"
     if states - {"skipped"} == {"success"}:
+        if v1_failure and results.get("vllm-numerics") == "success":
+            return "vLLM V2 通过，V1 精度超限", "orange"
         return ("已执行车道通过" if "skipped" in states else "全部通过"), "green"
     return "未完整执行", "grey"
 

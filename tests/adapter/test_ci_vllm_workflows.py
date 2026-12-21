@@ -86,7 +86,7 @@ class WorkflowTests(unittest.TestCase):
         return dict(line.split("=", 1) for line in raw.splitlines())
 
     def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
-        from ci.vllm_numerics_report import MODES, POSITIONS
+        from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, POSITIONS
         from tools.checkpoint_accuracy import POLICY
 
         steps = self.validation_steps()
@@ -101,11 +101,15 @@ class WorkflowTests(unittest.TestCase):
                 items["fp32-1"] = decision
                 metrics = {
                     m: {"positions": POSITIONS, "matches": POSITIONS, "operators": 1,
-                        "jsd": 0, "hits": int(m != "0")}
+                        "jsd": 0, "hits": int(m != "0"), "v1": "PASS",
+                        "maxima": dict.fromkeys(POLICY.keys() | LIMITS.keys(), 0.0)}
                     for m in MODES
                 }
                 metrics["1"]["jsd"] = jsd
-                report = {"items": items, "metrics": metrics, "verdict": decision}
+                metrics["1"]["maxima"]["max_top20_tail_jsd"] = jsd
+                if jsd > POLICY["max_top20_tail_jsd"]:
+                    metrics["1"]["v1"] = "FAIL"
+                report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": decision}
                 folder = Path(temp) / "results" / suite
                 folder.mkdir(parents=True)
                 (folder / "summary.json").write_text(json.dumps(report))

@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from ci.vllm_numerics_report import MODES, STEPS, complete
+from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, STEPS, complete, passes
 from tools import checkpoint_accuracy as accuracy
 from tools.checkpoint_files import fingerprint
 from tools.l15_checkpoint_reference import compare
@@ -70,7 +70,7 @@ def score(case, evidence, reference):
     # Reference logits at step t use this engine's generated tokens strictly before t.
     # Never compare distributions conditioned on another engine's divergent suffix.
     logp = reference(case["input_ids"], ids)
-    head = accuracy.compare_top20(logp, top)
+    head = accuracy.compare_top20(logp, top, include_tv=True)
     sampled = []
     for token, row in zip(ids, top):
         scores = {idx: lp for lp, idx in row}
@@ -88,6 +88,28 @@ def first_difference(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), None)
 
 
+def switch_error(off, current):
+    """Compare logprobs on identical prefixes, including the first differing step."""
+    worst = 0.0
+    for step, (left, right) in enumerate(zip(off["top20"], current["top20"])):
+        a = {token: lp for lp, token in left}
+        b = {token: lp for lp, token in right}
+        # For a missing token only an upper bound (the last returned score)
+        # is known. Charge the minimum provable gap, not a penalty for ties.
+        floor_a, floor_b = min(a.values()), min(b.values())
+        for token in a.keys() | b.keys():
+            if token not in a:
+                gap = b[token] - floor_a
+            elif token not in b:
+                gap = a[token] - floor_b
+            else:
+                gap = abs(a[token] - b[token])
+            worst = max(worst, gap)
+        if off["token_ids"][step] != current["token_ids"][step]:
+            break
+    return worst
+
+
 def evaluate(cases, runs, reference):
     accuracy.validate_cases(cases)
     prompts = [case for batch in cases for case in batch]
@@ -103,14 +125,22 @@ def evaluate(cases, runs, reference):
         if record["mode"] != mode or len(record["rows"]) != len(prompts):
             raise ValueError("missing or mismatched engine evidence")
         rows = [score(case, row, reference) for case, row in zip(prompts, record["rows"])]
-        decision = accuracy.verdict(rows)
-        details[mode] = {"decision": decision, "rows": rows}
+        for row, off, current in zip(rows, runs["0"]["rows"], record["rows"]):
+            row["max_switch_logprob_error"] = switch_error(off, current)
+        v1 = accuracy.verdict(rows)
+        maxima = {key: max(row[key] for row in rows) for key in LIMITS}
+        decision = {
+            "policy": POLICY_NAME, "limits": LIMITS, "maxima": maxima, "passed": passes(maxima, LIMITS),
+        }
+        details[mode] = {"decision": decision, "v1": v1, "rows": rows}
         items[f"fp32-{mode}"] = "PASS" if decision["passed"] else "FAIL"
         items[f"provider-{mode}"] = "PASS" if check_provider(record) else "FAIL"
         metrics[mode] = {
             "matches": sum(r["reference_top1_matches"] for r in rows),
             "positions": len(rows) * STEPS,
-            "jsd": decision["maxima"]["max_top20_tail_jsd"],
+            "jsd": maxima["max_top20_tail_jsd"],
+            "maxima": {**v1["maxima"], **maxima},
+            "v1": "PASS" if v1["passed"] else "FAIL",
             "hits": record.get("quant_probe", {}).get("lightop_hits"),
             "operators": len(record.get("dispatch", {})),
         }
@@ -191,6 +221,7 @@ def run(model, out, device):
     passed = all(v == "PASS" for v in items.values())
     return {
         "suite": "vllm-numerics",
+        "policy": POLICY_NAME,
         "items": items,
         "metrics": metrics,
         "verdict": "PASS" if passed else "FAIL",

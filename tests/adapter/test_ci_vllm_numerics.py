@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ci import feishu_notify as notify
-from ci.vllm_numerics_report import MODES, STEPS, complete
+from ci.vllm_numerics_report import MODES, POLICY_NAME, STEPS, complete
 from tools import checkpoint_accuracy as accuracy
 from tools import vllm_numerics as suite
 from tools.vllm_numerics_worker import (
@@ -127,6 +127,79 @@ def test_accuracy_and_provider_can_fail_independently():
     assert detail["1"]["first_difference_vs_off"]["context-512"] is None
 
 
+def test_common_tail_drift_keeps_v1_failure_and_warns_without_hiding_switch_regression():
+    cases, runs, ref = evidence()
+    for run in runs.values():
+        last = run["rows"][0]["top20"][0]
+        lp, token = last[-1]
+        last[-1] = (lp - 0.7, token)
+    items, metrics, details = suite.evaluate(cases, runs, lambda p, t: ref)
+    assert set(items.values()) == {"PASS"}
+    assert not details["0"]["v1"]["passed"]
+    assert metrics["1"]["maxima"]["max_top20_tail_tv"] < 1e-6
+    report = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": "PASS"}
+    needs = {"vllm-numerics": {"result": "success", "outputs": {"summary": json.dumps(report)}}}
+    states = notify.job_results(needs)
+    assert notify.overall(states, needs)[1] == "orange"
+    assert notify.overall({**states, "l2": "failure"}, needs)[1] == "red"
+    assert complete(report)
+    metrics["1"]["v1"] = "PASS"
+    assert not complete(report)
+    runs["1"]["rows"][0]["top20"][0][-1] = (lp - 1, token)
+    items, _, details = suite.evaluate(cases, runs, lambda p, t: ref)
+    assert items["fp32-1"] == "FAIL"
+    assert details["1"]["decision"]["maxima"]["max_switch_logprob_error"] == pytest.approx(0.3)
+
+
+def test_probability_drift_cannot_pass_on_top1_and_jsd_alone():
+    import math
+
+    cases, runs, ref = evidence()
+    # Transfer 2.1 percentage points without changing the winner or the tail.
+    for run in runs.values():
+        top = run["rows"][0]["top20"][0]
+        for i, delta in enumerate((-0.021, 0.021)):
+            lp, token = top[i]
+            top[i] = (math.log(math.exp(lp) + delta), token)
+    items, metrics, details = suite.evaluate(cases, runs, lambda p, t: ref)
+    assert metrics["1"]["matches"] == 24
+    assert metrics["1"]["jsd"] < accuracy.POLICY["max_top20_tail_jsd"]
+    assert metrics["1"]["maxima"]["max_top20_tail_tv"] == pytest.approx(0.021, abs=1e-6)
+    assert details["1"]["v1"]["passed"]
+    assert all(items[f"fp32-{mode}"] == "FAIL" for mode in MODES)
+
+
+def test_total_variation_includes_unreported_mass_and_preserves_default_api():
+    import math
+
+    import torch
+
+    ref = torch.full((1, 25), 0.04, dtype=torch.float64).log()
+    top = [[(math.log(0.039), i) for i in range(20)]]
+    assert "max_top20_tail_tv" not in accuracy.compare_top20(ref, top)
+    result = accuracy.compare_top20(ref, top, include_tv=True)
+    # Head loses 0.02, tail gains 0.02. Omitting the tail would report 0.01.
+    assert result["max_top20_tail_tv"] == pytest.approx(0.02)
+    limits = suite.LIMITS
+    maxima = dict.fromkeys(limits, 0.0)
+    maxima["max_top20_tail_tv"] = 0.02
+    assert suite.passes(maxima, limits)
+    maxima["max_top20_tail_tv"] = math.nextafter(0.02, 1)
+    assert not suite.passes(maxima, limits)
+
+
+def test_switch_error_aligns_ids_and_stops_after_first_divergence():
+    off = {"token_ids": [1, 1], "top20": [[(-0.7, 1), (-0.7, 2)], [(-0.1, 1), (-5., 3)]]}
+    on = {"token_ids": [2, 1], "top20": [[(-0.7, 2), (-0.7, 1)], [(-0.1, 1), (-8., 3)]]}
+    assert suite.switch_error(off, on) == 0
+    on = deepcopy(off)
+    off["top20"][0] = [(-0.1, 1), (-4., 2)]
+    on["top20"][0] = [(-0.1, 1), (-4., 3)]
+    assert suite.switch_error(off, on) == 0
+    on["top20"][0] = [(-0.1, 1), (-4.5, 3)]
+    assert suite.switch_error(off, on) == suite.switch_error(on, off) == 0.5
+
+
 def test_actual_prefix_and_first_divergence():
     cases, runs, ref = evidence()
     changed = runs["1"]["rows"][0]
@@ -209,9 +282,18 @@ def test_switch_off_leak_and_silent_fallback_are_rejected():
 def test_card_does_not_accept_partial_evidence():
     cases, runs, ref = evidence()
     items, metrics, _ = suite.evaluate(cases, runs, lambda p, t: ref)
-    good = {"items": items, "metrics": metrics, "verdict": "PASS"}
-    for change in ("none", "missing", "bad-count", "no-op", "leak", "nan", "over-limit"):
+    good = {"policy": POLICY_NAME, "items": items, "metrics": metrics, "verdict": "PASS"}
+    for change in ("none", "missing", "bad-count", "no-op", "leak", "nan", "over-limit",
+                   "policy", "missing-tv", "tv", "switch"):
         report = deepcopy(good)
+        if change == "policy":
+            del report["policy"]
+        if change == "missing-tv":
+            del report["metrics"]["1"]["maxima"]["max_top20_tail_tv"]
+        if change == "tv":
+            report["metrics"]["1"]["maxima"]["max_top20_tail_tv"] = 0.020001
+        if change == "switch":
+            report["metrics"]["1"]["maxima"]["max_switch_logprob_error"] = 0.151
         if change == "missing":
             del report["items"]["provider-0"]
         if change == "bad-count":
