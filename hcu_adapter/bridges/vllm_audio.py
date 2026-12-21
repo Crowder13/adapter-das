@@ -46,7 +46,9 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
             samples = max(count * channels, output_frames * (1 if mono else channels))
             if max_decode_bytes is not None and samples * 4 > max_decode_bytes:
                 raise ValueError("Audio exceeds VLLM_MAX_AUDIO_DECODE_BYTES")
-            frames = handle.readframes(count)
+            # wave rounds the data chunk down to complete frames. Request
+            # one more frame so a partial last sample/channel is not dropped.
+            frames = handle.readframes(count + 1)
     except (wave.Error, EOFError) as exc:
         raise ValueError("Invalid or unsupported PCM WAV audio") from exc
     if len(frames) != count * channels * width:

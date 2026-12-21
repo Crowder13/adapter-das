@@ -79,6 +79,27 @@ def test_exact_decoded_budget_and_truncation(tmp_path):
         _read_wav(BytesIO(b"RIFF" + struct.pack("<I", 4) + b"WAVE"))
 
 
+@pytest.mark.parametrize("channels,tail", [(1, b"\x01"), (2, b"\x01\x02")])
+def test_reject_incomplete_final_pcm_frame(channels, tail):
+    raw = bytearray(wav_bytes([0] * channels, channels=channels).getvalue())
+    # Declare the partial frame as data. A RIFF pad byte is outside that chunk.
+    raw.extend(tail)
+    struct.pack_into("<I", raw, 40, len(raw) - 44)
+    if len(raw) % 2:
+        raw.append(0)
+    struct.pack_into("<I", raw, 4, len(raw) - 8)
+    with pytest.raises(ValueError, match="Truncated"):
+        _read_wav(BytesIO(raw))
+
+
+def test_odd_sized_pcm_chunk_allows_riff_padding():
+    raw = bytearray(wav_bytes([128, 64, 192], width=1).getvalue())
+    raw.append(0)
+    struct.pack_into("<I", raw, 4, len(raw) - 8)
+    samples, _ = _read_wav(BytesIO(raw))
+    np.testing.assert_equal(samples[0], [0, -.5, .5])
+
+
 def test_install_preserves_core_and_explicit_backends(monkeypatch):
     media = ModuleType("vllm.multimodal.media")
     media.audio = ModuleType("vllm.multimodal.media.audio")
