@@ -141,27 +141,25 @@ def _supported(x, weight, lower, upper):
             and props.gcnArchName.split(':')[0] == 'gfx938')
 
 
-@lru_cache(maxsize=None)
-def _hipblaslt_module(device_index, _init_lock=threading.Lock()):
-    """Load the optional provider once for each device.
+@lru_cache(maxsize=1)
+def _load_hipblaslt_module():
+    # The extension owns one handle per host thread. All imports share that
+    # binding, so pin it to one device even if a thread changes devices.
+    device_index = torch.cuda.current_device()
+    try:
+        import hcu_tra173_bf16_fp32_lt as binding
+    except ModuleNotFoundError as exc:
+        if exc.name != 'hcu_tra173_bf16_fp32_lt':
+            raise
+        return None
+    return device_index, binding
 
-    ``lru_cache`` protects its dictionary, but it does not serialize two
-    concurrent cache misses. Without the explicit lock, two first calls on
-    different devices can both observe an uninitialized provider and pass the
-    hipBLASLt admission check while the extension is still being initialized.
-    The device is part of the cache key so a result created for one device can
-    never be reused as another device's admission result.
-    """
+
+def _hipblaslt_module(_init_lock=threading.Lock()):
+    # Serialize both cache lookup and publication. Two concurrent lru_cache
+    # misses could otherwise each return a different first device.
     with _init_lock:
-        try:
-            import hcu_tra173_bf16_fp32_lt as binding
-        except ModuleNotFoundError as exc:
-            if exc.name != 'hcu_tra173_bf16_fp32_lt':
-                raise
-            return None
-        # The original extension keeps one handle per host thread. Keep the
-        # device identity beside the binding and validate it at dispatch time.
-        return device_index, binding
+        return _load_hipblaslt_module()
 
 
 def _prefill_hipblaslt(x, weight):
@@ -174,7 +172,7 @@ def _prefill_hipblaslt(x, weight):
         device_index = torch.cuda.current_device()
     if device_index != torch.cuda.current_device():
         return None
-    provider = _hipblaslt_module(device_index)
+    provider = _hipblaslt_module()
     if provider is None or provider[0] != device_index:
         return None
     if x.is_neg() or weight.is_neg():

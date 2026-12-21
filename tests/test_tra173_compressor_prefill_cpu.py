@@ -3,6 +3,7 @@
 """CPU contracts for TRA-173 Prefill BF16->FP32 compressor Triton GEMM."""
 
 import ast
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 import importlib.util
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 from runpy import run_path
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 import unittest
 import weakref
@@ -428,6 +430,55 @@ class CompressorPrefillCpuContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'HIP launch'):
                 mod.prefill_bf16_to_fp32_mm(x, w)
             self.assertEqual(launches, [])
+
+    @patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '1', 'VLLM_BATCH_INVARIANT': '0'})
+    def test_hipblaslt_stays_on_first_device_across_thread_switches(self):
+        mod, launches, _, Tensor, cleanup = _load_under_stub(vllm_batch_invariant=False)
+        self.addCleanup(cleanup)
+        current = threading.local()
+        mod.torch.cuda.current_device = lambda: current.index
+        calls = []
+
+        def linear(x, weight):
+            calls.append(current.index)
+            return Tensor((x.shape[0], weight.shape[0]), dtype='float32', device=x.device)
+
+        def project(index):
+            current.index = index
+            device = SimpleNamespace(index=index)
+            result = mod.prefill_bf16_to_fp32_mm(
+                Tensor((257, 5120), device=device), Tensor((512, 5120), device=device))
+            self.assertEqual(result.device, device)
+
+        binding = SimpleNamespace(linear_bf16_fp32=linear)
+        with patch.dict(sys.modules, {'hcu_tra173_bf16_fp32_lt': binding}):
+            for index in (0, 1, 0):
+                project(index)
+        self.assertEqual(calls, [0, 0])
+        self.assertEqual([args[0].device.index for _, _, args, _ in launches], [1])
+
+    @patch.dict(os.environ, {'VLLM_USE_LINEAR_BF16_FP32_USE_BLASLT': '1'})
+    def test_concurrent_first_hipblaslt_calls_admit_one_device(self):
+        mod, _, _, Tensor, cleanup = _load_under_stub(vllm_batch_invariant=False)
+        self.addCleanup(cleanup)
+        current = threading.local()
+        start = threading.Barrier(2, timeout=5)
+        mod.torch.cuda.current_device = lambda: current.index
+
+        def project(index):
+            current.index = index
+            device = SimpleNamespace(index=index)
+            x, w = Tensor((257, 5120), device=device), Tensor((512, 5120), device=device)
+            start.wait()
+            return mod._prefill_hipblaslt(x, w) is not None
+
+        def linear(x, weight):
+            return Tensor((257, 512), dtype='float32', device=x.device)
+
+        binding = SimpleNamespace(linear_bf16_fp32=linear)
+        with patch.dict(sys.modules, {'hcu_tra173_bf16_fp32_lt': binding}), ThreadPoolExecutor(2) as pool:
+            admitted = list(pool.map(project, (0, 1)))
+        self.assertEqual(sum(admitted), 1)
 
     @patch.dict(os.environ, {"VLLM_BATCH_INVARIANT": "0"})
     def test_non_current_device_fallback_and_restore(self):
