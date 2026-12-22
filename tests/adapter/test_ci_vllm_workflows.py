@@ -77,13 +77,76 @@ class WorkflowTests(unittest.TestCase):
         return workflow["jobs"]["validate"]["steps"]
 
     @staticmethod
-    def summarize(steps, root, suite, outcome):
+    def summarize(steps, root, suite, outcome, **outcomes):
         step = next(s for s in steps if s.get("id") == "summary")
         code = step["run"].split("\n", 1)[1].rsplit("\nPY", 1)[0]
-        env = {**os.environ, "SUITE": suite, "OUTCOME": outcome, "PYTHONPATH": str(ROOT)}
+        env = {**os.environ, "SUITE": suite, "OUTCOME": outcome, "PYTHONPATH": str(ROOT), **outcomes}
         raw = subprocess.check_output([sys.executable, "-c", code], cwd=root, env=env,
                                       text=True, timeout=10)
         return dict(line.split("=", 1) for line in raw.splitlines())
+
+    def test_upstream_summary_identifies_the_failed_stage_and_preserves_cases(self):
+        from ci import feishu_notify as notify
+
+        steps = self.validation_steps()
+        for checkout, deps, gate, expected in (
+            ("skipped", "skipped", "skipped", "setup"),
+            ("failure", "skipped", "skipped", "upstream-checkout"),
+            ("success", "failure", "skipped", "upstream-dependencies"),
+            ("success", "success", "failure", "execution"),
+            ("success", "success", "success", "activation"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp) / "results/vllm-l15"
+                directory.mkdir(parents=True)
+                if gate != "failure":
+                    # Stale results must not mask a failure before the controller ran.
+                    (directory / "summary.json").write_text(json.dumps(
+                        {"verdict": "FAIL", "items": {"activation": "FAIL"}}))
+                outputs = self.summarize(steps, temp, "upstream", "skipped",
+                                         UPSTREAM_CHECKOUT=checkout, UPSTREAM_DEPS=deps, UPSTREAM_GATE=gate)
+                report = json.loads(outputs["summary"])
+                self.assertEqual(report, {"verdict": "FAIL", "items": {expected: "FAIL"}})
+                self.assertEqual(report, json.loads((directory / "workflow-summary.json").read_text()))
+                needs = {"vllm-l15": {"result": "success" if gate == "success" else "failure", "outputs": outputs}}
+                detail = notify.details_markdown(needs, notify.job_results(needs))
+                self.assertIn(expected, detail)
+                self.assertEqual("0/1" in detail, expected == "activation")
+                if expected == "upstream-checkout":
+                    self.assertIn("上游源码拉取失败，测试未执行", detail)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_pinned_checkout_retries_fetch_and_lazy_checkout_in_fresh_trees(self):
+        step = next(s for s in self.validation_steps() if s.get("id") == "upstream_checkout")
+        manifest = json.loads((ROOT / "tests/manifests/vllm_l15_v033.json").read_text())
+        self.assertEqual(step["env"]["UPSTREAM_SHA"], manifest["commit"])
+        # Never contact GitHub. Fail fetch first, then fail a lazy blob transfer.
+        stub = '''
+        sleep() { :; }
+        timeout() { shift; "$@"; }
+        git() {
+          if [[ $3 == fetch ]]; then
+            echo "$2" >> attempts
+            [[ $attempt != 1 ]]
+          elif [[ $3 == checkout ]]; then
+            [[ $attempt == 3 && $RECOVER == yes ]]
+          fi
+        }
+        '''
+        for recover in ("yes", "no"):
+            with self.subTest(recover=recover), tempfile.TemporaryDirectory() as temp:
+                env = {**os.environ, **step["env"], "RUNNER_TEMP": ".", "GITHUB_OUTPUT": "out", "RECOVER": recover}
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", stub + step["run"]],
+                                        cwd=temp, env=env, capture_output=True, text=True, timeout=10, check=False)
+                trees = (Path(temp) / "attempts").read_text().splitlines()
+                self.assertEqual(len(set(trees)), 3)
+                output = Path(temp) / "out"
+                if recover == "yes":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(output.read_text().strip(), "tree=" + trees[-1])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(output.exists())
 
     def test_numerics_jsd_consistency_in_summary_and_standalone_card(self):
         from ci.vllm_numerics_report import LIMITS, MODES, POLICY_NAME, POSITIONS

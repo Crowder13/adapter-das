@@ -55,6 +55,12 @@ GATES = [
     ("G4-long", "长文"),
 ]
 TRIGGER = {"schedule": "定时任务", "workflow_dispatch": "手动触发"}
+VLLM_L15_STAGES = {
+    "setup": "准备阶段未完成，测试未执行",
+    "upstream-checkout": "上游源码拉取失败，测试未执行",
+    "upstream-dependencies": "上游测试依赖安装失败，测试未执行",
+    "execution": "测试未生成报告，请检查执行日志",
+}
 
 # 卡片里全是 emoji/中文；Windows(GBK) 下本地试跑会 UnicodeEncodeError，
 # 统一把标准输出改成 UTF-8（CI 的 ubuntu-latest 本来就是 UTF-8，这里不影响）
@@ -225,6 +231,9 @@ def details_markdown(needs, results):
             continue
         # vLLM 车道的 EMPTY（import-only 模块、rc=5）不算失败，单独计数
         fails = [name for name, state in items.items() if state == "FAIL"]
+        if jid == "vllm-l15" and len(items) == 1 and fails and fails[0] in VLLM_L15_STAGES:
+            lines.append(f"**{label}** — {VLLM_L15_STAGES[fails[0]]}（{fails[0]}）")
+            continue
         empty = [name for name, state in items.items() if state not in ("PASS", "FAIL")]
         total = len(items)
         passed = total - len(fails) - len(empty)
