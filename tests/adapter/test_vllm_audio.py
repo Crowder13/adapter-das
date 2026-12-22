@@ -65,6 +65,34 @@ def test_limits_before_read(monkeypatch, limits):
         _read_wav(stream, **limits)
 
 
+@pytest.mark.parametrize("source,target", [(44101, 16000), (16000, 44101)])
+def test_large_resample_grid_rejected_before_pcm_read(monkeypatch, source, target):
+    stream = wav_bytes([0] * 1000, sample_rate=source)
+    monkeypatch.setattr(wave.Wave_read, "readframes", lambda *_: pytest.fail("read PCM"))
+    monkeypatch.setattr(bridge, "_resample", lambda *_: pytest.fail("resampled"))
+    with pytest.raises(ValueError, match="resampling kernel limit"):
+        _wav_load_audio(stream, sr=target, max_decode_bytes=16384)
+
+
+@pytest.mark.parametrize("source", [8000, 11025, 16000, 22050, 24000, 44100, 48000, 96000])
+def test_common_resampling_ratios_keep_existing_path(monkeypatch, source):
+    resample = Mock(side_effect=lambda data, *_: data)
+    monkeypatch.setattr(bridge, "_resample", resample)
+    data, rate = _wav_load_audio(wav_bytes([0], sample_rate=source), sr=16000)
+    assert rate == 16000 and data.shape == (1,)
+    assert resample.call_count == int(source != rate)
+
+
+def test_resample_grid_includes_filter_padding(monkeypatch):
+    # 48k -> 16k reduces to 3:1 with a half-width of 19.
+    monkeypatch.setattr(bridge, "_MAX_KERNEL_ELEMENTS", 41)
+    bridge._check_resample_size(48000, 16000)
+    monkeypatch.setattr(bridge, "_MAX_KERNEL_ELEMENTS", 40)
+    with pytest.raises(ValueError, match="resampling kernel limit"):
+        bridge._check_resample_size(48000, 16000)
+    assert _wav_load_audio(wav_bytes([0], sample_rate=44101), sr=None)[1] == 44101
+
+
 def test_exact_decoded_budget_and_truncation(tmp_path):
     stream = wav_bytes([-32768, 0, 0, 16384], channels=2)
     path = tmp_path / "stereo.WAV"

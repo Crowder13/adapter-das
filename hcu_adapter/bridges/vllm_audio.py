@@ -4,10 +4,27 @@ from __future__ import annotations
 
 from functools import wraps
 from io import BytesIO
+from math import ceil, gcd
 from pathlib import Path
 import wave
 
 import numpy as np
+
+
+# torchaudio constructs several arrays of the same shape as its sinc kernel.
+# Bound each FP32 grid to 4 MiB independently of the decoded PCM allowance.
+_MAX_KERNEL_ELEMENTS = 1 << 20
+_FILTER_WIDTH = 6
+_ROLLOFF = 0.99
+
+
+def _check_resample_size(source, target):
+    divisor = gcd(source, target)
+    source //= divisor
+    target //= divisor
+    width = ceil(_FILTER_WIDTH * source / (min(source, target) * _ROLLOFF))
+    if target * (source + 2 * width) > _MAX_KERNEL_ELEMENTS:
+        raise ValueError("WAV sample rate conversion exceeds the resampling kernel limit")
 
 
 def _is_wav(path):
@@ -46,6 +63,8 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
             samples = max(count * channels, output_frames * (1 if mono else channels))
             if max_decode_bytes is not None and samples * 4 > max_decode_bytes:
                 raise ValueError("Audio exceeds VLLM_MAX_AUDIO_DECODE_BYTES")
+            if target != rate:
+                _check_resample_size(rate, target)
             # wave rounds the data chunk down to complete frames. Request
             # one more frame so a partial last sample/channel is not dropped.
             frames = handle.readframes(count + 1)
@@ -76,7 +95,10 @@ def _resample(data, native_sr, target_sr):
     import torch
     from torchaudio.functional import resample
 
-    return resample(torch.from_numpy(data), native_sr, target_sr).numpy()
+    return resample(
+        torch.from_numpy(data), native_sr, target_sr,
+        lowpass_filter_width=_FILTER_WIDTH, rolloff=_ROLLOFF,
+    ).numpy()
 
 
 def _wav_load_audio(path, *, sr=22050, mono=True, max_duration_s=None, max_decode_bytes=None):
