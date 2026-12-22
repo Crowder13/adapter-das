@@ -277,3 +277,42 @@ def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
         assert result == 'native reason'
     else:
         assert 'fp8_ds_mla' in result
+
+
+@pytest.mark.parametrize('positional', [False, True])
+def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypatch, positional):
+    import vllm.config as config
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl as Native
+    from hcu_adapter.bridges import vllm as bridge
+    from hcu_adapter.infra import hcu_env
+
+    ns = SimpleNamespace
+    cfg = ns(model_config=ns(dtype=torch.bfloat16, hf_text_config=ns(
+        model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
+        num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128)),
+        cache_config=ns(cache_dtype='fp8_ds_mla'), speculative_config=None,
+        attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None),
+        parallel_config=ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
+                           prefill_context_parallel_size=1, decode_context_parallel_size=1))
+    monkeypatch.setattr(hcu_env, 'vllm_custom_ops_allowed', lambda: True)
+    monkeypatch.setattr(bridge, 'detect_hcu', lambda: ns(architecture='gfx936'))
+    monkeypatch.setattr(config, 'get_current_vllm_config', lambda: cfg)
+    calls = []
+    monkeypatch.setattr(Native, '__init__', lambda self, *a, **kw: calls.append((a, kw)))
+    vendor = ns(flash_mla_sparse_fwd=vendor_sparse, flash_mla_with_kvcache=lambda **kw: None,
+                get_mla_metadata=lambda: None)
+    impl = kernel.build_backend(vendor).get_impl_cls()
+
+    def build(size, dtype='fp8_ds_mla'):
+        if positional:
+            return impl(8, size, 1., 1, None, None, dtype)
+        return impl(num_heads=8, head_size=size, kv_cache_dtype=dtype)
+
+    build(512)
+    with pytest.raises(ValueError, match='D512'):
+        build(512, 'auto')
+    cfg.speculative_config = ns(enable_adaptive_verification=False)
+    with pytest.raises(ValueError, match='D512'):
+        build(512)
+    build(576)
+    assert len(calls) == 2

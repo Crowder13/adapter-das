@@ -142,9 +142,18 @@ def build_backend(vendor):
 
     class HcuSparseFlashMLAImpl(NativeImpl, HcuQueryCapacityImpl, HcuIndexCapacityImpl):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
             from vllm.config import get_current_vllm_config
             cfg = get_current_vllm_config()
+            # Core's selector cache does not distinguish ordinary MTP from
+            # no speculation. Recheck before allocating any native workspace.
+            head_size = args[1] if len(args) > 1 else kwargs.get('head_size')
+            if head_size == 512:
+                from hcu_adapter.bridges.vllm import detect_hcu
+
+                dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
+                if dtype != 'fp8_ds_mla' or not _glm5next_packed_nope(cfg, detect_hcu().architecture):
+                    raise ValueError('HCU GLM5Next NoPE D512 requires qualified packed KV without MTP')
+            super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
             self._glm_current_stream = (
                 cfg.model_config is not None
