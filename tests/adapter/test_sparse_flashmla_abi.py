@@ -15,7 +15,8 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
 
     ns = SimpleNamespace
     text = ns(model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
-              num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128)
+              num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
+              index_n_heads=32, index_kpool_compress=True)
     parallel = ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
                   prefill_context_parallel_size=1, decode_context_parallel_size=1,
                   enable_expert_parallel=ep)
@@ -31,6 +32,7 @@ def test_glm5next_packed_nope_requires_qualified_layout(monkeypatch, ep):
     for obj, attr, value in (
         (text, 'model_type', 'glm_moe_dsa'), (text, 'qk_rope_head_dim', 64),
         (text, 'kv_lora_rank', 448), (text, 'index_topk', 1024),
+        (text, 'index_n_heads', 16), (text, 'index_kpool_compress', False),
         (text, 'index_kpool', 1), (text, 'num_attention_heads', 128),
         (cfg.model_config, 'dtype', torch.float16), (cfg, 'speculative_config', object()),
         (parallel, 'tensor_parallel_size', 4), (parallel, 'data_parallel_size', 2),
@@ -289,7 +291,8 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
     ns = SimpleNamespace
     cfg = ns(model_config=ns(dtype=torch.bfloat16, hf_text_config=ns(
         model_type='glm5_next_text', kv_lora_rank=512, qk_rope_head_dim=0,
-        num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128)),
+        num_attention_heads=64, index_topk=2048, index_kpool=4, index_head_dim=128,
+        index_n_heads=32, index_kpool_compress=True)),
         cache_config=ns(cache_dtype='fp8_ds_mla'), speculative_config=None,
         attention_config=ns(backend='FLASHMLA_SPARSE', hisparse_config=None),
         parallel_config=ns(tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
@@ -311,6 +314,11 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
     build(512)
     with pytest.raises(ValueError, match='D512'):
         build(512, 'auto')
+    for attr, value in (('index_n_heads', 16), ('index_kpool_compress', False)):
+        with monkeypatch.context() as patch:
+            patch.setattr(cfg.model_config.hf_text_config, attr, value)
+            with pytest.raises(ValueError, match='D512'):
+                build(512)
     cfg.speculative_config = ns(enable_adaptive_verification=False)
     with pytest.raises(ValueError, match='D512'):
         build(512)

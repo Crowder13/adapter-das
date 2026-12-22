@@ -37,6 +37,10 @@ def _glm5next_packed_nope(cfg, architecture):
         and parallel.pipeline_parallel_size == parallel.data_parallel_size == 1
         and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
         and (text.kv_lora_rank, text.qk_rope_head_dim, text.num_attention_heads) == (512, 0, 64)
+        # Only qualify the compressed index layout exercised with the HCU
+        # Kpool indexer. Core's HIP fallback can require global AITER.
+        and getattr(text, 'index_n_heads', None) == 32
+        and getattr(text, 'index_kpool_compress', False)
         and (text.index_kpool, text.index_head_dim, text.index_topk) == (4, 128, 2048)
     )
 
