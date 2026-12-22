@@ -228,6 +228,14 @@ def build_backend(vendor):
                 return [576, 512]
             return [576]
 
+        @classmethod
+        def supports_combination(cls, head_size, dtype, kv_cache_dtype, *args, **kwargs):
+            # Core resolves skipped layers to 'auto' even if the global cache
+            # uses the packed D576 layout. Only that layout pads NoPE queries.
+            if head_size == 512 and kv_cache_dtype != 'fp8_ds_mla':
+                return 'HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer'
+            return super().supports_combination(head_size, dtype, kv_cache_dtype, *args, **kwargs)
+
         @staticmethod
         def get_impl_cls():
             return HcuSparseFlashMLAImpl

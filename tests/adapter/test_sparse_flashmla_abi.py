@@ -259,3 +259,21 @@ def test_main_glm_constructor_delegates_then_scopes_current_stream(monkeypatch, 
     assert value._glm_current_stream is expected
     assert value.group_conversion_decode_only is expected
     assert value.index_group == (None if expected else 'original')
+
+
+@pytest.mark.parametrize('dtype', [None, 'auto', 'float16', 'bfloat16', 'fp8_e5m2', 'fp8_ds_mla'])
+def test_nope_checks_effective_layer_cache_dtype(monkeypatch, dtype):
+    from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseBackend
+
+    vendor = SimpleNamespace(flash_mla_sparse_fwd=vendor_sparse,
+        flash_mla_with_kvcache=lambda **kwargs: None, get_mla_metadata=lambda: None)
+    backend = kernel.build_backend(vendor)
+    monkeypatch.setattr(HYV4FlashMLASparseBackend, 'supports_combination',
+                        classmethod(lambda cls, *args, **kwargs: 'native reason'))
+    args = (torch.bfloat16, dtype, 64, True, False, True, False, SimpleNamespace(major=9))
+    assert backend.supports_combination(576, *args) == 'native reason'
+    result = backend.supports_combination(512, *args)
+    if dtype == 'fp8_ds_mla':
+        assert result == 'native reason'
+    else:
+        assert 'fp8_ds_mla' in result
