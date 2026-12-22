@@ -224,6 +224,16 @@ def details_markdown(needs, results):
         if jid in OBSERVE_JOBS and result == "failure" and "FAIL" not in items.values():
             lines.append(f"**{label}** 观察失败或记录不完整，请检查本次任务的 result.json")
             continue
+        if jid == "vllm-l15" and json.loads(needs[jid]["outputs"]["summary"]).get("interrupted"):
+            line = f"**{label}** — 执行中断，结果不完整"
+            if items:
+                passed = sum(state == "PASS" for state in items.values())
+                line += f"；已记录 {len(items)} 组，通过 {passed} 组"
+                failed = [name for name, state in items.items() if state == "FAIL"]
+                if failed:
+                    line += "；失败：" + "、".join(failed[:6])
+            lines.append(line)
+            continue
         if not items:
             lines.append(
                 f"**{label}** — 未产生明细（job 结果 {result}；脚本没跑到判定）"

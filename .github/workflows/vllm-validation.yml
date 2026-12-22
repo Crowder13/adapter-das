@@ -132,6 +132,12 @@ jobs:
           HCU_VLLM_GSM8K_JSONL: ${{ vars.HCU_VLLM_GSM8K_JSONL }}
         run: |
           HCU_GPU_IDS="$HIP_VISIBLE_DEVICES" OUTPUT_DIR="$PWD/results/$SUITE" bash ci/vllm_extended.sh "$SUITE" --run-prepared
+      - name: Isolate upstream evidence for this attempt
+        id: upstream_results
+        if: always() && inputs.suite == 'upstream'
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/vllm-evidence.XXXXXXXX")
+          echo "UPSTREAM_ROOT=$root" >> "$GITHUB_ENV"
       - name: Checkout pinned upstream tests
         id: upstream_checkout
         if: inputs.suite == 'upstream'
@@ -167,7 +173,7 @@ jobs:
         if: inputs.suite == 'upstream'
         env:
           UPSTREAM_TREE: ${{ steps.upstream_checkout.outputs.tree }}
-        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out results/vllm-l15
+        run: python3 -m tools.vllm_upstream_gate --up-tree "$UPSTREAM_TREE" --out "${UPSTREAM_ROOT:?}/vllm-l15"
       - name: vLLM L2 real server suite
         if: inputs.suite == 'models'
         env:
@@ -200,16 +206,23 @@ jobs:
           from pathlib import Path
           suite = os.environ['SUITE']
           dirs = {'models': 'vllm-l2', 'upstream': 'vllm-l15', 'parallel': 'vllm-parallel'}
-          path = Path('results') / dirs.get(suite, suite) / 'summary.json'
-          if suite == 'upstream' and os.environ['UPSTREAM_GATE'] not in ('success', 'failure'):
+          root = os.environ.get('UPSTREAM_ROOT') if suite == 'upstream' else 'results'
+          path = Path(root) / dirs.get(suite, suite) / 'summary.json' if root else None
+          gate = os.environ.get('UPSTREAM_GATE')
+          if suite == 'upstream' and (gate == 'skipped' or not root):
               stage = 'setup'
               if os.environ['UPSTREAM_CHECKOUT'] == 'failure':
                   stage = 'upstream-checkout'
               elif os.environ['UPSTREAM_DEPS'] == 'failure':
                   stage = 'upstream-dependencies'
               value = {'verdict': 'FAIL', 'items': {stage: 'FAIL'}}
+          elif suite == 'upstream' and gate == 'cancelled':
+              value = json.loads(path.read_text()) if path.is_file() else {'items': {}}
+              value.update(verdict='FAIL', interrupted=True)
           else:
               value = json.loads(path.read_text()) if path.is_file() else {'verdict': 'FAIL', 'items': {'execution': 'FAIL'}}
+              if suite == 'upstream' and gate != 'success':
+                  value['verdict'] = 'FAIL'
           if suite == 'parallel':
               from ci.vllm_parallel_report import validate
               value = validate(value)
@@ -222,17 +235,17 @@ jobs:
                   value['verdict'] = 'FAIL'
                   if 'FAIL' not in value.get('items', {}).values():
                       value.setdefault('items', {})['execution'] = 'FAIL'
-          if suite in ('upstream', 'parallel') or suite.startswith('vllm-'):
+          if path and (suite in ('upstream', 'parallel') or suite.startswith('vllm-')):
               path.parent.mkdir(parents=True, exist_ok=True)
               (path.parent / 'workflow-summary.json').write_text(json.dumps(value) + '\n')
           print('summary=' + json.dumps(value, separators=(',', ':')))
           print('models=' + json.dumps(value.get('models', {}), separators=(',', ':')))
           PY
       - name: Upload validation evidence
-        if: always()
+        if: always() && (inputs.suite != 'upstream' || steps.upstream_results.outcome == 'success')
         uses: actions/upload-artifact@v4
         with:
           name: vllm-${{ inputs.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: results/vllm-*/
+          path: ${{ inputs.suite != 'upstream' && 'results/vllm-*/' || env.UPSTREAM_ROOT }}
           if-no-files-found: warn
           retention-days: 7

@@ -26,7 +26,10 @@ MLA 覆盖非等长序列及带偏移的非对齐 CP gather，MoE 覆盖无效�
 
 CI 只检出固定提交的 `tests/` 和根目录文件。拉取和检出各限时 5 分钟，
 任一步传输失败都换新目录重试，总共最多 3 次。失败不跳过门禁。
-`results/vllm-l15/workflow-summary.json` 和飞书区分准备阶段（`setup`）、
+每次 CI 执行使用独立临时目录，只汇总和上传本次的 `vllm-l15/`。
+执行中取消时保留已完成的分组，标记 `interrupted: true` 和 `verdict: FAIL`；
+没有报告时不推断测试从未执行，也不把中断计为一组测试。
+`vllm-l15/workflow-summary.json` 和飞书区分准备阶段（`setup`）、
 上游拉取（`upstream-checkout`）、测试依赖（`upstream-dependencies`）和执行后缺少报告（`execution`）。
 这些状态不是算子用例结果。
 

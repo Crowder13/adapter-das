@@ -85,10 +85,32 @@ class WorkflowTests(unittest.TestCase):
                                       text=True, timeout=10)
         return dict(line.split("=", 1) for line in raw.splitlines())
 
-    def test_upstream_summary_identifies_the_failed_stage_and_preserves_cases(self):
+    def upstream_summary(self, checkout, deps, gate, current):
         from ci import feishu_notify as notify
 
-        steps = self.validation_steps()
+        with tempfile.TemporaryDirectory() as temp:
+            old = Path(temp) / "results/vllm-l15"
+            old.mkdir(parents=True)
+            (old / "summary.json").write_text(json.dumps({"verdict": "PASS", "items": {"old": "PASS"}}))
+            root = Path(temp) / "attempt"
+            directory = root / "vllm-l15"
+            if current is not None:
+                directory.mkdir(parents=True)
+                (directory / "summary.json").write_text(json.dumps(current))
+            outputs = self.summarize(self.validation_steps(), temp, "upstream", "skipped",
+                                     UPSTREAM_ROOT=str(root), UPSTREAM_CHECKOUT=checkout,
+                                     UPSTREAM_DEPS=deps, UPSTREAM_GATE=gate)
+            report = json.loads(outputs["summary"])
+            self.assertEqual(report, json.loads((directory / "workflow-summary.json").read_text()))
+            self.assertFalse((old / "workflow-summary.json").exists())
+            result = "failure" if gate == "skipped" else gate
+            needs = {"vllm-l15": {"result": result, "outputs": outputs}}
+            states = notify.job_results(needs)
+            if gate != "success":
+                self.assertEqual(notify.overall(states, needs)[1], "red")
+            return report, notify.details_markdown(needs, states)
+
+    def test_upstream_summary_identifies_the_failed_stage_and_preserves_cases(self):
         for checkout, deps, gate, expected in (
             ("skipped", "skipped", "skipped", "setup"),
             ("failure", "skipped", "skipped", "upstream-checkout"),
@@ -96,24 +118,64 @@ class WorkflowTests(unittest.TestCase):
             ("success", "success", "failure", "execution"),
             ("success", "success", "success", "activation"),
         ):
-            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
-                directory = Path(temp) / "results/vllm-l15"
-                directory.mkdir(parents=True)
-                if gate != "failure":
-                    # Stale results must not mask a failure before the controller ran.
-                    (directory / "summary.json").write_text(json.dumps(
-                        {"verdict": "FAIL", "items": {"activation": "FAIL"}}))
-                outputs = self.summarize(steps, temp, "upstream", "skipped",
-                                         UPSTREAM_CHECKOUT=checkout, UPSTREAM_DEPS=deps, UPSTREAM_GATE=gate)
-                report = json.loads(outputs["summary"])
+            with self.subTest(expected=expected):
+                current = {"verdict": "FAIL", "items": {"activation": "FAIL"}} if gate == "success" else None
+                report, detail = self.upstream_summary(checkout, deps, gate, current)
                 self.assertEqual(report, {"verdict": "FAIL", "items": {expected: "FAIL"}})
-                self.assertEqual(report, json.loads((directory / "workflow-summary.json").read_text()))
-                needs = {"vllm-l15": {"result": "success" if gate == "success" else "failure", "outputs": outputs}}
-                detail = notify.details_markdown(needs, notify.job_results(needs))
                 self.assertIn(expected, detail)
                 self.assertEqual("0/1" in detail, expected == "activation")
                 if expected == "upstream-checkout":
                     self.assertIn("上游源码拉取失败，测试未执行", detail)
+
+    def test_upstream_cancelled_with_and_without_partial_results(self):
+        for items in ({}, {"activation": "PASS"}, {"activation": "PASS", "norm": "FAIL"}):
+            with self.subTest(items=items):
+                current = {"verdict": "FAIL", "items": items} if items else None
+                report, detail = self.upstream_summary("success", "success", "cancelled", current)
+                self.assertEqual(report, {"verdict": "FAIL", "items": items, "interrupted": True})
+                self.assertIn("执行中断，结果不完整", detail)
+                self.assertNotIn("未执行", detail)
+                self.assertNotIn("全部通过", detail)
+                if items:
+                    self.assertIn(f"已记录 {len(items)} 组，通过 1 组", detail)
+                if "norm" in items:
+                    self.assertIn("失败：norm", detail)
+
+    def test_upstream_failed_gate_cannot_publish_pass_or_lose_real_failures(self):
+        for state in ("PASS", "FAIL"):
+            with self.subTest(state=state):
+                current = {"verdict": state, "items": {"activation": state}}
+                report, _ = self.upstream_summary("success", "success", "failure", current)
+                self.assertEqual(report, {"verdict": "FAIL", "items": current["items"]})
+
+    def test_upstream_missing_attempt_root_still_reports_setup_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            outputs = self.summarize(self.validation_steps(), temp, "upstream", "skipped",
+                                     UPSTREAM_ROOT="", UPSTREAM_CHECKOUT="skipped",
+                                     UPSTREAM_DEPS="skipped", UPSTREAM_GATE="skipped")
+            self.assertEqual(json.loads(outputs["summary"]), {"verdict": "FAIL", "items": {"setup": "FAIL"}})
+            self.assertFalse(list(Path(temp).iterdir()))
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_upstream_gate_and_upload_use_fresh_attempt_root(self):
+        steps = self.validation_steps()
+        prepare = next(s for s in steps if s.get("id") == "upstream_results")
+        gate = next(s for s in steps if s.get("id") == "upstream_gate")
+        upload = next(s for s in steps if s.get("uses") == "actions/upload-artifact@v4")
+        self.assertIn("always()", prepare["if"])
+        self.assertIn('${UPSTREAM_ROOT:?}/vllm-l15', gate["run"])
+        self.assertIn("env.UPSTREAM_ROOT", upload["with"]["path"])
+        with tempfile.TemporaryDirectory() as temp:
+            env = {**os.environ, "RUNNER_TEMP": ".", "GITHUB_ENV": "env"}
+            for _ in range(2):
+                subprocess.run(["bash", "-eo", "pipefail", "-c", prepare["run"]], cwd=temp, env=env,
+                               timeout=10, check=True)
+            roots = (Path(temp) / "env").read_text().splitlines()
+            self.assertEqual(len(set(roots)), 2)
+            for entry in roots:
+                key, path = entry.split("=", 1)
+                self.assertEqual(key, "UPSTREAM_ROOT")
+                self.assertTrue((Path(temp) / path).is_dir())
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_pinned_checkout_retries_fetch_and_lazy_checkout_in_fresh_trees(self):
