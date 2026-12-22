@@ -18,6 +18,10 @@ _FILTER_WIDTH = 6
 _ROLLOFF = 0.99
 
 
+class _NativeWavRate(int):
+    """Identify fallback WAV tuples passed unchanged to Core's audio parser."""
+
+
 def _check_resample_size(source, target):
     divisor = gcd(source, target)
     source //= divisor
@@ -111,6 +115,9 @@ def _wav_load_audio(path, *, sr=22050, mono=True, max_duration_s=None, max_decod
     if sr is not None and int(sr) != native_sr:
         data = _resample(data, native_sr, int(sr))
         native_sr = int(sr)
+    if sr is None:
+        # AudioMediaIO defers conversion until the model's target rate is known.
+        native_sr = _NativeWavRate(native_sr)
     return data[0] if mono else data, native_sr
 
 
@@ -124,6 +131,22 @@ def install():
     original = audio_media.load_audio
     if getattr(original, "_hcu_wav_fallback", False):
         return False
+    from vllm.multimodal import audio as core_audio
+
+    resample = core_audio.resample_audio_torchaudio
+    if not getattr(resample, "_hcu_wav_guard", False):
+        @wraps(resample)
+        def checked_resample(audio, *, orig_sr, target_sr):
+            if isinstance(orig_sr, _NativeWavRate):
+                source, target = int(orig_sr), int(round(target_sr))
+                if target <= 0:
+                    raise ValueError("Invalid target sample rate")
+                if source != target:
+                    _check_resample_size(source, target)
+            return resample(audio, orig_sr=orig_sr, target_sr=target_sr)
+
+        checked_resample._hcu_wav_guard = True
+        core_audio.resample_audio_torchaudio = checked_resample
 
     @wraps(original)
     def load_audio(path, *, sr=22050, mono=True, max_duration_s=None,

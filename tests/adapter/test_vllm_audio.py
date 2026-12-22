@@ -136,7 +136,46 @@ def test_odd_sized_pcm_chunk_allows_riff_padding():
     np.testing.assert_equal(samples[0], [0, -.5, .5])
 
 
-def test_install_preserves_core_and_explicit_backends(monkeypatch):
+@pytest.fixture
+def core_audio(monkeypatch):
+    mm = ModuleType("vllm.multimodal")
+    mm.audio = ModuleType("vllm.multimodal.audio")
+    mm.audio.resample_audio_torchaudio = lambda audio, **kwargs: audio
+    monkeypatch.setitem(sys.modules, mm.__name__, mm)
+    monkeypatch.setitem(sys.modules, mm.audio.__name__, mm.audio)
+    return mm.audio
+
+
+def test_deferred_wav_guard_at_parser_target_rate(monkeypatch, core_audio):
+    media = ModuleType("vllm.multimodal.media")
+    media.audio = ModuleType("vllm.multimodal.media.audio")
+
+    def missing(*args, **kwargs):
+        raise ImportError
+
+    media.audio.load_audio = missing
+    monkeypatch.setitem(sys.modules, media.__name__, media)
+    calls = []
+
+    def convert(audio, **kwargs):
+        calls.append(kwargs)
+        return audio
+
+    core_audio.resample_audio_torchaudio = convert
+    assert bridge.install()
+    # Core passes the native (samples, rate) tuple to the model's parser.
+    samples, rate = media.audio.load_audio(wav_bytes([0], sample_rate=44101), sr=None)
+    resample = core_audio.resample_audio_torchaudio
+    with pytest.raises(ValueError, match="resampling kernel limit"):
+        resample(samples, orig_sr=rate, target_sr=16000.0)
+    assert calls == []
+    assert resample(samples, orig_sr=int(rate), target_sr=16000) is samples
+    samples, rate = media.audio.load_audio(wav_bytes([0], sample_rate=44100), sr=None)
+    assert resample(samples, orig_sr=rate, target_sr=16000) is samples
+    assert len(calls) == 2
+
+
+def test_install_preserves_core_and_explicit_backends(monkeypatch, core_audio):
     media = ModuleType("vllm.multimodal.media")
     media.audio = ModuleType("vllm.multimodal.media.audio")
     original = media.audio.load_audio = Mock(return_value="core")
