@@ -166,6 +166,43 @@ def core_audio(monkeypatch):
     return mm.audio
 
 
+def test_direct_wav_resampling_uses_core_thread_guards(monkeypatch, core_audio):
+    convert = Mock(side_effect=lambda data, **kwargs: data[:, ::2])
+    monkeypatch.setattr(core_audio, "resample_audio_torchaudio", convert)
+    samples, rate = _wav_load_audio(wav_bytes([0] * 160), sr=8000)
+    assert samples.shape == (80,) and rate == 8000
+    assert convert.call_count == 1
+    assert convert.call_args.kwargs == {"orig_sr": 16000, "target_sr": 8000}
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_deferred_wav_output_budget(monkeypatch, core_audio, channels):
+    media = ModuleType("vllm.multimodal.media")
+    media.audio = ModuleType("vllm.multimodal.media.audio")
+    media.audio.load_audio = Mock(side_effect=ImportError)
+    media.audio.load_audio._hcu_wav_fallback = False
+    monkeypatch.setitem(sys.modules, media.__name__, media)
+    convert = Mock(side_effect=lambda data, **kwargs: data)
+    convert._hcu_wav_guard = False
+    core_audio.resample_audio_torchaudio = convert
+    assert bridge.install()
+
+    # Two frames at 12 kHz round up to three at 16 kHz, per channel.
+    def load(limit):
+        stream = wav_bytes([0] * (2 * channels), sample_rate=12000, channels=channels)
+        return media.audio.load_audio(stream, sr=None, mono=channels == 1, max_decode_bytes=limit)
+
+    data, rate = load(12 * channels - 1)
+    resample = core_audio.resample_audio_torchaudio
+    with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"):
+        resample(data, orig_sr=rate, target_sr=16000)
+    convert.assert_not_called()
+    for limit in (12 * channels, None):
+        data, rate = load(limit)
+        assert resample(data, orig_sr=rate, target_sr=16000) is data
+    assert convert.call_count == 2
+
+
 def test_deferred_wav_guard_at_parser_target_rate(monkeypatch, core_audio):
     media = ModuleType("vllm.multimodal.media")
     media.audio = ModuleType("vllm.multimodal.media.audio")

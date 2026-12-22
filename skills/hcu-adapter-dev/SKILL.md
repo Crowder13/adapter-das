@@ -612,12 +612,12 @@ compatibility case where vLLM 0.33 receives WAV `BytesIO` audio but the image
 has none of `torchcodec`, `soundfile`, or a usable PyAV decoder. The bridge is
 installed from `hcu_runtime_plugin()` before vLLM serving imports the
 transcription path. It decodes PCM WAV with the standard-library `wave` module,
-supports 8/16/24/32-bit samples, performs optional mono conversion and uses the
-existing `torchaudio.functional.resample` for sample-rate conversion. Before
-reading PCM, it rejects rate pairs that require more than 1,048,576 filter
-coefficients (4 MiB per FP32 grid). For native-rate WAV input the model's
-parser supplies the target rate later. Check the same limit before Core's
-torchaudio resampler runs on that fallback tuple. Non-WAV
+supports 8/16/24/32-bit samples and performs optional mono conversion.
+Use Core's `resample_audio_torchaudio` to retain its thread and oneDNN guards.
+For a known target rate, check the float32 output byte budget and the
+1,048,576-coefficient filter limit (4 MiB per FP32 grid) before reading PCM.
+For native-rate WAV input, carry the original byte allowance to the model's
+parser and check both limits before Core resamples the fallback tuple. Non-WAV
 inputs remain on vLLM's original loader; decode-size and duration limits remain
 fail-closed.
 

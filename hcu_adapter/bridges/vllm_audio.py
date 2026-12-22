@@ -20,7 +20,18 @@ _ROLLOFF = 0.99
 
 
 class _NativeWavRate(int):
-    """Identify fallback WAV tuples passed unchanged to Core's audio parser."""
+    """Carry the fallback decode budget until Core knows the model rate."""
+
+    def __new__(cls, rate, max_decode_bytes=None):
+        value = super().__new__(cls, rate)
+        value.max_decode_bytes = max_decode_bytes
+        return value
+
+
+def _check_output_bytes(frames, channels, source, target, limit):
+    output_frames = (frames * target + source - 1) // source
+    if limit is not None and output_frames * channels * 4 > limit:
+        raise ValueError("Audio exceeds VLLM_MAX_AUDIO_DECODE_BYTES")
 
 
 def _check_resample_size(source, target):
@@ -64,11 +75,12 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
             target = rate if sr is None else int(sr)
             if target <= 0:
                 raise ValueError("Invalid target sample rate")
-            output_frames = (count * target + rate - 1) // rate
-            samples = max(count * channels, output_frames * (1 if mono else channels))
-            if max_decode_bytes is not None and samples * 4 > max_decode_bytes:
+            if max_decode_bytes is not None and count * channels * 4 > max_decode_bytes:
                 raise ValueError("Audio exceeds VLLM_MAX_AUDIO_DECODE_BYTES")
             if target != rate:
+                _check_output_bytes(
+                    count, 1 if mono else channels, rate, target, max_decode_bytes,
+                )
                 _check_resample_size(rate, target)
             # wave leaves the stream at the start of the first data payload.
             # getnframes() rounds down, even if the partial tail is absent
@@ -104,13 +116,10 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
 
 
 def _resample(data, native_sr, target_sr):
-    import torch
-    from torchaudio.functional import resample
+    # Core limits CPU threads and disables oneDNN before worker forks.
+    from vllm.multimodal.audio import resample_audio_torchaudio
 
-    return resample(
-        torch.from_numpy(data), native_sr, target_sr,
-        lowpass_filter_width=_FILTER_WIDTH, rolloff=_ROLLOFF,
-    ).numpy()
+    return resample_audio_torchaudio(data, orig_sr=native_sr, target_sr=target_sr)
 
 
 def _wav_load_audio(path, *, sr=22050, mono=True, max_duration_s=None, max_decode_bytes=None):
@@ -125,7 +134,7 @@ def _wav_load_audio(path, *, sr=22050, mono=True, max_duration_s=None, max_decod
         native_sr = int(sr)
     if sr is None:
         # AudioMediaIO defers conversion until the model's target rate is known.
-        native_sr = _NativeWavRate(native_sr)
+        native_sr = _NativeWavRate(native_sr, max_decode_bytes)
     return data[0] if mono else data, native_sr
 
 
@@ -150,6 +159,10 @@ def install():
                 if target <= 0:
                     raise ValueError("Invalid target sample rate")
                 if source != target:
+                    channels = 1 if audio.ndim == 1 else audio.shape[0]
+                    _check_output_bytes(
+                        audio.shape[-1], channels, source, target, orig_sr.max_decode_bytes,
+                    )
                     _check_resample_size(source, target)
             return resample(audio, orig_sr=orig_sr, target_sr=target_sr)
 
