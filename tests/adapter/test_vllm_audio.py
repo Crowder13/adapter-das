@@ -120,6 +120,26 @@ def test_reject_incomplete_final_pcm_frame(channels, tail):
         _read_wav(BytesIO(raw))
 
 
+@pytest.mark.parametrize("channels,width", [(1, 2), (2, 2), (1, 3), (2, 4)])
+def test_missing_partial_tail_at_eof(monkeypatch, channels, width):
+    raw = bytearray(wav_bytes([0] * channels * 2, channels=channels, width=width).getvalue())
+    struct.pack_into("<I", raw, 4, len(raw) - 8 + 1)
+    struct.pack_into("<I", raw, 40, len(raw) - 44 + 1)
+    monkeypatch.setattr(wave.Wave_read, "readframes", lambda *_: pytest.fail("read PCM"))
+    with pytest.raises(ValueError, match="Truncated"):
+        _read_wav(BytesIO(raw))
+
+
+def test_wav_with_ancillary_chunk_before_pcm():
+    raw = bytearray(wav_bytes([0, 16384]).getvalue())
+    raw[36:36] = b"JUNK" + struct.pack("<I", 3) + b"abc\x00"
+    struct.pack_into("<I", raw, 4, len(raw) - 8)
+    stream = BytesIO(raw)
+    samples, _ = _read_wav(stream)
+    assert not stream.closed
+    np.testing.assert_equal(samples[0], [0, .5])
+
+
 def test_truncated_ancillary_chunk_is_a_decode_error():
     # The optional chunk claims more bytes than remain in the RIFF container.
     stream = BytesIO(b"RIFF" + struct.pack("<I", 16) + b"WAVEJUNK"

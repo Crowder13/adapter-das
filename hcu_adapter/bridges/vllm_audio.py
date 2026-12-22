@@ -2,6 +2,7 @@
 """Decode PCM WAV only when vLLM's automatic decoders are unavailable."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import wraps
 from io import BytesIO
 from math import ceil, gcd
@@ -45,11 +46,11 @@ def _is_wav(path):
 def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono=True):
     if isinstance(path, BytesIO):
         path.seek(0)
-        source = path
+        stream = nullcontext(path)
     else:
-        source = str(path)
+        stream = open(path, "rb")
     try:
-        with wave.open(source, "rb") as handle:
+        with stream as source, wave.open(source, "rb") as handle:
             channels = handle.getnchannels()
             rate = handle.getframerate()
             width = handle.getsampwidth()
@@ -69,13 +70,20 @@ def _read_wav(path, *, max_duration_s=None, max_decode_bytes=None, sr=None, mono
                 raise ValueError("Audio exceeds VLLM_MAX_AUDIO_DECODE_BYTES")
             if target != rate:
                 _check_resample_size(rate, target)
-            # wave rounds the data chunk down to complete frames. Request
-            # one more frame so a partial last sample/channel is not dropped.
-            frames = handle.readframes(count + 1)
+            # wave leaves the stream at the start of the first data payload.
+            # getnframes() rounds down, even if the partial tail is absent
+            # at EOF. Check the chunk's byte count, excluding RIFF padding.
+            source.seek(-8, 1)
+            header = source.read(8)
+            expected = count * channels * width
+            if (len(header) != 8 or header[:4] != b"data"
+                    or int.from_bytes(header[4:], "little") != expected):
+                raise ValueError("Truncated PCM WAV audio")
+            frames = handle.readframes(count)
     except (wave.Error, EOFError, RuntimeError) as exc:
         # wave raises RuntimeError when skipping a chunk past the RIFF boundary.
         raise ValueError("Invalid or unsupported PCM WAV audio") from exc
-    if len(frames) != count * channels * width:
+    if len(frames) != expected:
         raise ValueError("Truncated PCM WAV audio")
     if width == 1:
         values = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128) / 128
