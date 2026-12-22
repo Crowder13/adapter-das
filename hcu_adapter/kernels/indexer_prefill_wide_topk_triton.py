@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hcu_adapter.infra import hcu_env
+
 from .indexer_topk_lightop import _radix_key, select_topk_candidates
 from .indexer_topk_post_triton import finish_topk
 
@@ -125,7 +127,8 @@ def select_wide_prefill_topk(logits, starts, lengths, out, *, bounded=True):
         _order_wide_top512[(rows,)](logits, candidates, scan_lengths, idx, logits.stride(0), num_warps=8)
         # Keep direct writes within the original large, bounded prefill path.
         direct = (bounded and rows >= 128 and out.is_contiguous()
-                  and os.getenv("HCU_DSV41_PREFILL_TOP512") == "1")
+                  and os.getenv("HCU_DSV41_PREFILL_TOP512") == "1"
+                  and hcu_env.vllm_custom_ops_allowed())
         if direct:
             # The selector validated contiguous int32 metadata. A row may
             # otherwise overwrite another program's start or end before it loads.

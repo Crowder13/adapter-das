@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the wide Top512 launch contracts without importing Triton or LightOp."""
+"""Exercise prefill dispatch without importing Triton or LightOp."""
 import ast
 from contextlib import contextmanager, nullcontext
 import os
@@ -11,6 +11,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+
+from hcu_adapter.infra import hcu_env
 
 
 def _load(ns, filename, function):
@@ -30,12 +32,49 @@ class _Launch:
         return self.fn
 
 
-@pytest.mark.parametrize('offset, direct', [
-    (-128, True), (-127, False), (0, False), (17, False),
-    (128 * 512 - 1, False), (128 * 512, True),
+@pytest.mark.parametrize('master', ['0', 'off', None, '1'])
+def test_prefill_providers_honor_master_without_plugin(monkeypatch, master):
+    if master is None:
+        monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    else:
+        monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
+    monkeypatch.setenv('HCU_DSV41_PREFILL_SLOTS', '1')
+    monkeypatch.setenv('HCU_DSV41_PREFILL_ROPE', '1')
+    device = torch.device('cuda', 0)
+
+    def tensor(shape, dtype=torch.int32):
+        t = MagicMock(shape=shape, ndim=len(shape), dtype=dtype, device=device, is_cuda=True)
+        t.is_neg.return_value = False
+        t.is_contiguous.return_value = True
+        t.numel.return_value = shape[0]
+        t.stride.return_value = 1
+        return t
+
+    api = MagicMock(wraps=torch, int32=torch.int32, int64=torch.int64, bfloat16=torch.bfloat16)
+    api.version.hip = 'mock'
+    api.cuda.device.return_value = nullcontext()
+    api.empty.return_value = api.empty_like.return_value = object()
+    slots, rotate = MagicMock(), MagicMock()
+    ns = dict(torch=api, hcu_env=hcu_env, triton=MagicMock(), _supported_device=lambda _: True,
+              _physical_slots=_Launch(slots), _prefill_rope=_Launch(rotate))
+    filename = 'dsv41_prefill_ops_triton.py'
+    chunk = SimpleNamespace(token_to_seq=tensor((1,)), cu_seq_lens=tensor((2,)),
+                            block_table=tensor((1, 1)), total_seq_lens=1)
+    out = _load(ns, filename, 'slots_for_prefill')(chunk, device, 64)
+    q = tensor((128, 32, 128), torch.bfloat16)
+    rotated = _load(ns, filename, 'rotate_prefill')(q, tensor((128,)), tensor((128, 64), torch.bfloat16))
+    allowed = master in (None, '1')
+    assert (out is not None) == (rotated is not None) == allowed
+    assert slots.call_count == rotate.call_count == int(allowed)
+
+
+@pytest.mark.parametrize('master, offset, direct', [
+    (None, -128, True), (None, -127, False), (None, 0, False), (None, 17, False),
+    (None, 128 * 512 - 1, False), (None, 128 * 512, True),
+    ('0', -128, False), ('off', -128, False), ('1', -128, True),
 ])
 @pytest.mark.parametrize('field', ['starts', 'lengths'])
-def test_metadata_ranges(monkeypatch, field, offset, direct):
+def test_metadata_ranges(monkeypatch, field, master, offset, direct):
     rows, width = 128, 32772
     buf = torch.empty(rows * 514, dtype=torch.int32)
     out = buf[rows:-rows].view(rows, 512)
@@ -44,6 +83,10 @@ def test_metadata_ranges(monkeypatch, field, offset, direct):
     lengths = metadata if field == 'lengths' else torch.empty_like(metadata)
     starts.fill_(7)
     lengths.fill_(width)
+    if master is None:
+        monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
+    else:
+        monkeypatch.setenv('VLLM_HCU_USE_CUSTOM_OPS', master)
     monkeypatch.setenv('HCU_DSV41_PREFILL_TOP512', '1')
     monkeypatch.setattr(torch.cuda, 'device', lambda target: nullcontext())
     calls = []
@@ -56,9 +99,13 @@ def test_metadata_ranges(monkeypatch, field, offset, direct):
         calls.append('direct')
         dst.fill_(11)
 
-    ns = dict(torch=torch, os=os, select_topk_candidates=lambda *args, **kw: object(),
+    def read_values(x, idx, values, pitch, **kw):
+        calls.append('values')
+        values.zero_()
+
+    ns = dict(torch=torch, os=os, hcu_env=hcu_env, select_topk_candidates=lambda *args, **kw: object(),
               _order_wide_top512=_Launch(lambda x, cand, limit, idx, pitch, **kw: idx.zero_()),
-              _values512=_Launch(lambda x, idx, values, pitch, **kw: values.zero_()),
+              _values512=_Launch(read_values),
               _emit512=_Launch(emit), finish_topk=finish)
     select = _load(ns, 'indexer_prefill_wide_topk_triton.py', 'select_wide_prefill_topk')
     # Exercise the CUDA-only dispatcher using real CPU storage for alias checks.
@@ -66,11 +113,12 @@ def test_metadata_ranges(monkeypatch, field, offset, direct):
     assert not select(data, starts, lengths, out)
     logits = MagicMock(wraps=data, shape=data.shape, ndim=2, device=data.device, is_cuda=True)
     assert select(logits, starts, lengths, out)
-    assert calls == ['direct' if direct else 'temporary']
+    assert calls == (['values', 'direct'] if direct else ['temporary'])
     assert (out == 11).all()
 
 
 def test_launch_device_and_restoration(monkeypatch):
+    monkeypatch.delenv('VLLM_HCU_USE_CUSTOM_OPS', raising=False)
     current, calls = [0], []
     dev = SimpleNamespace(index=1, type='cuda')
 
@@ -98,7 +146,7 @@ def test_launch_device_and_restoration(monkeypatch):
     api.cuda.device = device
     api.cuda.get_device_properties.return_value.multi_processor_count = 64
     api.empty.side_effect = tensor
-    ns = dict(torch=api, os=os, triton=SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y),
+    ns = dict(torch=api, os=os, hcu_env=hcu_env, triton=SimpleNamespace(cdiv=lambda x, y: (x + y - 1) // y),
               _supported_device=lambda i: i == 1,
               _topk_live_scores=record('scores'), _order_wide_top512=record('order'),
               _values512=record('values'), _emit512=record('emit'))

@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from hcu_adapter.infra import hcu_env
+
 from .indexer_topk_post_triton import _supported_device
 
 
@@ -27,6 +29,8 @@ def _physical_slots(seq, offsets, table, slots, n, table_stride, nr, nc,
 
 def slots_for_prefill(chunk, device, page_records):
     """Map validated Core metadata to physical slots, or decline unsupported layouts."""
+    if not hcu_env.vllm_custom_ops_allowed():
+        return None
     seq, offsets, table = chunk.token_to_seq, chunk.cu_seq_lens, chunk.block_table
     n = chunk.total_seq_lens
     if (torch.version.hip is None or device.type != "cuda"
@@ -69,6 +73,8 @@ def _prefill_rope(Q, CS, Out, HEADS: tl.constexpr):
 
 def rotate_prefill(q, positions, rope):
     """Rotate the final 64 dimensions of a contiguous BF16 prefill query."""
+    if not hcu_env.vllm_custom_ops_allowed():
+        return None
     if (torch.version.hip is None or not q.is_cuda or q.ndim != 3
             or q.dtype != torch.bfloat16
             or q.shape[1:] != (32, 128) or not 128 <= q.shape[0] <= 32768
