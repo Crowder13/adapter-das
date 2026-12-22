@@ -7,6 +7,13 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def _enable_prefill_providers(monkeypatch):
+    # Exercise eligible kernels even when the parent process requests rollback.
+    # Master-off coverage lives in tests/test_prefill_top512_dispatch.py.
+    monkeypatch.setenv("VLLM_HCU_USE_CUSTOM_OPS", "1")
+
+
 def test_cpu_metadata_and_query_decline():
     from hcu_adapter.kernels import dsv41_prefill_ops_triton as ops
 
