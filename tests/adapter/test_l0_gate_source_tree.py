@@ -33,6 +33,9 @@ _STALE_SITE = {
     "hcu_adapter/infra/hcu_config.py": "BACKEND_CATALOG = {}\n",
 }
 
+# What the probe child prints: where its hcu_adapter came from.
+_WHICH_ADAPTER = "import hcu_adapter; print(hcu_adapter.__file__)"
+
 
 def _image_with_stale_wheel(tmp_path):
     """The CI image as far as a Python child can tell: env whose startup loads the old package."""
@@ -43,7 +46,7 @@ def _image_with_stale_wheel(tmp_path):
         path.write_text(text, encoding="utf-8", newline="\n")
     env = {**os.environ, "PYTHONPATH": str(site), "HCU_ADAPTER_HOST": "none"}
     # The pit is really there: this interpreter starts with the stale package loaded.
-    probe = _run([sys.executable, "-c", "import hcu_adapter; print(hcu_adapter.__file__)"], env)
+    probe = _run([sys.executable, "-c", _WHICH_ADAPTER], env)
     assert Path(probe.stdout.strip()).resolve().is_relative_to(site.resolve())
     return env
 
