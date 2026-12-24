@@ -253,6 +253,14 @@ def test_can_fuse_prefill_mask_guards(monkeypatch):
     assert kernel._can_fuse_prefill_mask(
         q, torch.zeros((3, 1, 640), dtype=torch.int32), lengths, provider
     )
+    c128 = torch.zeros((3, 1, 384), dtype=torch.int32)
+    assert not kernel._can_fuse_prefill_mask(q, c128, lengths, provider)
+    monkeypatch.setattr(kernel, "can_swap_prefill_output", lambda root: True)
+    monkeypatch.setattr(kernel, "_has_private_storage", lambda root: True)
+    with kernel.zero_copy_output_scope(torch.empty((4096, 64, 512), device="meta"),
+                                       dsv4_direct=True):
+        assert kernel._can_fuse_prefill_mask(q, c128, lengths, provider)
+    assert not kernel._can_fuse_prefill_mask(q, c128, lengths, provider)
     assert not kernel._can_fuse_prefill_mask(q, dense, lengths, object())
     assert not kernel._can_fuse_prefill_mask(
         SimpleNamespace(shape=(3, 16, 512), device=SimpleNamespace(index=0)), dense, lengths, provider
@@ -658,7 +666,8 @@ def test_native_prefill_output_lifetime_and_inverse_rope(
         wheel = None
     target = arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2611261254.g07ceff'
 
-    if arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2612231610.g369f85':
+    v4_build = arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2612231610.g369f85'
+    if v4_build:
         target = direct
     a = inputs(rows=rows, heads=64, width=width, kv_rows=700, device='cuda')
     angles = torch.randn(rows, 32, device='cuda')
@@ -678,6 +687,8 @@ def test_native_prefill_output_lifetime_and_inverse_rope(
             assert not changed, 'disabled zero-copy replaced the output storage'
         elif target:
             assert changed, f'{arch} {wheel}: expected storage transfer for {rows} rows'
+        elif v4_build:
+            assert not changed, 'V4-only build swapped storage outside the opt-in scope'
         # Exercise the in-place consumer without importing a serving framework.
         tail = out[..., -64:]
         even, odd = tail[..., ::2].float(), tail[..., 1::2].float()
@@ -791,6 +802,7 @@ def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
     monkeypatch.setattr(kernel, "_supported_device", lambda _: True)
     monkeypatch.setattr(kernel, "_prefill_tile_rows", lambda x: min(2048, len(x)))
     monkeypatch.setattr(kernel, "can_swap_prefill_output", lambda _: case != "guard_off")
+    monkeypatch.setattr(kernel, "_has_private_storage", lambda _: True)
     monkeypatch.setattr(kernel, "_can_fuse_prefill_mask", lambda *_: case != "other_provider")
     monkeypatch.setattr(kernel, "_verified_output_provider", lambda *_: True)
     monkeypatch.setattr(kernel, "_write_prefill_tile", writer)
@@ -802,3 +814,31 @@ def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
     assert kernel._ZERO_COPY_ROOT.get() is None
     if lengths is not None:
         assert lengths.eq(131).all()
+
+
+def test_dsv4_direct_scope_restored_on_error(monkeypatch):
+    monkeypatch.setattr(kernel, 'can_swap_prefill_output', lambda _: True)
+    monkeypatch.setattr(kernel, '_has_private_storage', lambda _: True)
+    root = torch.empty((2304, 64, 512), device='meta')
+    with pytest.raises(RuntimeError, match='nested'):
+        with kernel.zero_copy_output_scope(root, dsv4_direct=True):
+            with kernel.zero_copy_output_scope(None):
+                assert not kernel._DSV4_DIRECT.get()
+                assert kernel._ZERO_COPY_ROOT.get() is None
+            assert kernel._DSV4_DIRECT.get() and kernel._ZERO_COPY_ROOT.get() is root
+            raise RuntimeError('nested')
+    assert not kernel._DSV4_DIRECT.get() and kernel._ZERO_COPY_ROOT.get() is None
+
+
+@pytest.mark.parametrize('case', ['disabled', 'partial', 'aliased'])
+@torch.inference_mode()
+def test_dsv4_direct_rejects_unowned_root(monkeypatch, case):
+    monkeypatch.setattr(kernel, 'can_swap_prefill_output', lambda _: case != 'disabled')
+    rows = 257 if case == 'partial' else 2304
+    root = torch.empty((rows, 64, 512), device='meta', dtype=torch.bfloat16)
+    if case == 'aliased':
+        alias = root.view_as(root)
+        assert alias._base is None and not kernel._has_private_storage(root)
+    with kernel.zero_copy_output_scope(root, dsv4_direct=True):
+        assert kernel._ZERO_COPY_ROOT.get() is None
+        assert not kernel._DSV4_DIRECT.get()

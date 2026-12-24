@@ -30,6 +30,7 @@ _MIN_RETRY_TILE_ROWS = 128
 _ZERO_COPY_ENV = 'HCU_MLA_PREFILL_ZERO_COPY'
 _ZERO_COPY_ROOT: ContextVar[torch.Tensor | None] = ContextVar(
     'hcu_mla_prefill_zero_copy_root', default=None)
+_DSV4_ROWS = (2304, 4096)
 _DSV4_DIRECT = ContextVar('hcu_dsv4_direct_mla', default=False)
 
 
@@ -48,6 +49,12 @@ def can_swap_prefill_output(output: torch.Tensor) -> bool:
 @contextmanager
 def zero_copy_output_scope(root: torch.Tensor, *, dsv4_direct: bool = False):
     """Carry the exact PCP-owned output through the native prefill slices."""
+    # Validate before Core takes temporary slices. In inference mode even
+    # a same-sized alias can have _base=None; set_ would leave it stale.
+    if dsv4_direct and (root is None or not can_swap_prefill_output(root)
+                        or root.shape[0] not in _DSV4_ROWS or not _has_private_storage(root)):
+        root = None
+        dsv4_direct = False
     token = _ZERO_COPY_ROOT.set(root)
     direct = _DSV4_DIRECT.set(dsv4_direct)
     try:
@@ -202,11 +209,10 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
     columns = None
     sink = None if attn_sink is None else attn_sink[:q.shape[1]].contiguous()
     tile_rows = _prefill_tile_rows(q)
-    # PCP8 owns the complete 256 MiB output at the full prefill extent.
-    # A whole native result can replace that storage. On allocation failure
-    # the loop below retries the two original 128 MiB tiles before shrinking.
+    # Try one owned output first. On OOM retry at the original 2048-row
+    # tile size, including the 256-row remainder for a 2304-row tail.
     root = _ZERO_COPY_ROOT.get()
-    full_rows = (2304, 4096) if _DSV4_DIRECT.get() else (4096,)
+    full_rows = _DSV4_ROWS if _DSV4_DIRECT.get() else (4096,)
     if (tile_rows == 2048 and q.shape[0] in full_rows and q.shape[1:] == (64, 512)
             and root is not None and root.shape == output.shape
             and root.device == output.device and root.stride() == output.stride()
