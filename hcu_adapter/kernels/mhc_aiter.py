@@ -21,7 +21,7 @@ from pathlib import Path
 import torch
 
 LOG = logging.getLogger("hcu.adapter")
-_TORCH_POST_TOKEN_CHUNK = 1024
+_TORCH_TOKEN_CHUNK = 1024
 _PRE = ('residual', 'fn', 'hc_scale', 'hc_base', 'rms_eps', 'hc_pre_eps',
         'hc_sinkhorn_eps', 'hc_post_mult_value', 'sinkhorn_repeat')
 _SPECS = {
@@ -254,6 +254,7 @@ class MhcAiterRuntime:
         if split_k not in ('auto', '1', '2', '4', '8', '16', '32'):
             raise ValueError('mHC split-K must be auto or 1/2/4/8/16/32')
         self.provider = provider
+        self.architecture = None
         self.kernels = kernels
         self.rms_norm = rms_norm
         self.pre_mix = pre_mix
@@ -342,6 +343,16 @@ class MhcAiterRuntime:
                                    rms_eps, pre_eps, sinkhorn_eps, post_mult, repeat)
         return post, comb, layer, gemm, sqrsum
 
+    def _requires_torch_pre(self, residual):
+        if self.provider.tilelang_enabled:
+            return self.provider.tilelang_pre is None
+        # Legacy AITER big_fuse corrupts the H4096 mixing matrix on odd
+        # gfx936 batches, also when called indirectly through mhc_pre.
+        return residual.shape[0] == 1 or (
+            self.architecture == 'gfx936' and residual.shape[1:] == (4, 4096)
+            and residual.shape[0] % 2 != 0
+        )
+
     def pre(self, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
             hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits=1,
             norm_weight=None, norm_eps=0.0):
@@ -349,15 +360,14 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)[:3]
-        supported = self._pre_supported(residual, fn, hc_scale, hc_base)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
+        supported = (not self._requires_torch_pre(residual)
+                     and self._pre_supported(residual, fn, hc_scale, hc_base))
         # Enabling TileLang rejects every legacy Pre route, including mhc_pre
         # which can call big_fuse internally. Missing project/stage2 capability
         # must select Torch before execution, exactly as delayed() does.
-        native = (supported and not t1_fallback and not self.provider.tilelang_enabled
+        native = (supported and not self.provider.tilelang_enabled
                   and self.provider.pre is not None and n_splits == 1)
-        staged = (supported and not t1_fallback and not native
+        staged = (supported and not native
                   and self.provider.project is not None and self.provider.stage2_ready)
         if native:
             with torch.device(residual.device):
@@ -366,6 +376,13 @@ class MhcAiterRuntime:
         elif staged:
             splits = select_splits(residual.shape[0], 4, residual.shape[-1], str(n_splits))
             post, comb, layer, _, _ = self._staged_pre(*args, splits)
+        elif residual.ndim == 3 and residual.shape[0] > _TORCH_TOKEN_CHUNK:
+            # Bound the FP32 residual copies. Keep normalization and optional
+            # quantization on the reassembled layer, once per batch.
+            chunks = [self.kernels.mhc_pre_torch(rows, *args[1:], n_splits)
+                      for rows in residual.split(_TORCH_TOKEN_CHUNK)]
+            post, comb, layer = (torch.cat(parts) for parts in zip(*chunks))
+            del chunks
         else:
             post, comb, layer = self.kernels.mhc_pre_torch(*args, n_splits)
         normed = self._norm(layer, norm_weight, norm_eps)
@@ -394,14 +411,14 @@ class MhcAiterRuntime:
         if self.provider.post is not None and supported:
             out = torch.empty_like(residual)
             self.provider.post(out, x, residual, post_layer_mix, comb_res_mix)
-        elif (len(outer) == 1 and outer[0] > _TORCH_POST_TOKEN_CHUNK
+        elif (len(outer) == 1 and outer[0] > _TORCH_TOKEN_CHUNK
               and x.shape == (*outer, hidden)
               and comb_res_mix.shape == (*outer, hc, hc)):
             # The reference post operation mixes streams independently per token.
             # Bound its FP32 temporaries while keeping the full BF16 output.
             out = torch.empty_like(residual)
-            for start in range(0, outer[0], _TORCH_POST_TOKEN_CHUNK):
-                rows = slice(start, start + _TORCH_POST_TOKEN_CHUNK)
+            for start in range(0, outer[0], _TORCH_TOKEN_CHUNK):
+                rows = slice(start, start + _TORCH_TOKEN_CHUNK)
                 out[rows].copy_(self.kernels.mhc_post_torch(
                     x[rows], residual[rows], post_layer_mix[rows], comb_res_mix[rows]))
         else:
@@ -415,9 +432,7 @@ class MhcAiterRuntime:
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat)
         if residual.numel() == 0:
             return self._empty_pre(residual)
-        tilelang_ready = self.provider.tilelang_enabled and self.provider.tilelang_pre is not None
-        t1_fallback = residual.shape[0] == 1 and not tilelang_ready
-        staged = (not t1_fallback and self.provider.project is not None
+        staged = (not self._requires_torch_pre(residual) and self.provider.project is not None
                   and self.provider.stage2_ready
                   and self._pre_supported(residual, fn, hc_scale, hc_base, pre_mix, x))
         if staged:

@@ -3,8 +3,8 @@
 
 """Opt-in vLLM 0.33 mHC compatibility via public OOT and official Torch math.
 
-This host bridge owns registration/ABI only. Official post/head stay unchanged;
-no vendor implementation, framework source rewrite or private registry is used.
+This host bridge owns registration and ABI checks. On gfx936 it selects Core's
+Triton head and, in Torch mode, the native residual post operation.
 """
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class _Publication:
 
 
 def selected_mode() -> str:
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return 'stock'
     value, source = hcu_env.resolve(MODE_VARIABLE, host='vllm')
     if value not in ('stock', 'torch', 'aiter'):
@@ -126,7 +126,7 @@ def _default_mega_provider():
 
 
 def selected_mega():
-    if op_disabled('vllm_mhc'):
+    if not hcu_env.vllm_custom_ops_allowed() or op_disabled('vllm_mhc'):
         return False
     value, source = hcu_env.resolve(MEGA_VARIABLE, host='vllm')
     if value not in ('0', '1'):
@@ -569,6 +569,41 @@ def _declare_mega(runtime, mega_provider=None):
     return seam, runtime.seam_meta
 
 
+def _torch_post(mhc, kernels):
+    # The final residual has no following pre operation to fuse with.
+    class HcuTorchMHCPostOp(mhc.MHCPostOp):
+        def forward_hip(self, x, residual, post_layer_mix, comb_res_mix):
+            return kernels.mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
+
+    return HcuTorchMHCPostOp
+
+
+def _triton_head(mhc):
+    torch = import_module('torch')
+
+    class HcuHCHeadOp(mhc.HCHeadOp):
+        def forward_hip(self, hidden_states, hc_fn, hc_scale, hc_base, rms_norm_eps, hc_eps):
+            mult, width = hidden_states.shape[-2:]
+            flat = hidden_states.view(-1, mult, width)
+            out = hidden_states.new_empty((flat.shape[0], width), dtype=torch.bfloat16)
+            torch.ops.vllm.hc_head_triton(
+                flat, hc_fn, hc_scale, hc_base, out, width, rms_norm_eps, hc_eps, mult,
+            )
+            return out.view(*hidden_states.shape[:-2], width)
+
+    return HcuHCHeadOp
+
+
+def _provider_for_arch(provider, arch):
+    # TileLang's packed BF16 conversion needs gfx938 or gfx92a instructions.
+    # Keep TileLang requested but unavailable so both Pre paths use Torch
+    # instead of the legacy big_fuse kernel on odd token counts.
+    if arch == "gfx936" and provider.tilelang_enabled and provider.tilelang_pre is not None:
+        return replace(provider, tilelang_pre=None, tilelang_module=None,
+                       tilelang_source_digest="unsupported-gfx936")
+    return provider
+
+
 def _load_aiter_provider():
     """Probe the real HIP provider; absent capability is documented fallback.
 
@@ -669,13 +704,24 @@ def install() -> bool:
             mega = mega_backend.MhcMegaRuntime(
                 mega_provider, import_module('torch').ops.vllm.hc_collapse_triton)
         if aiter_mode:
-            provider = _load_aiter_provider()
+            provider = _provider_for_arch(_load_aiter_provider(), detected.architecture)
             split_k = selected_split_k(mode)
         else:
             provider = None
             split_k = '1'
         owners = ((mhc.MHCPreOp, mhc.MHCFusedPostPreOp, mhc.MHCPreDelayedOp, mhc.MHCPostOp)
                   if aiter_mode else (mhc.MHCPreOp, mhc.MHCFusedPostPreOp))
+        triton_head = detected.architecture == "gfx936" and getattr(mhc, "HAS_TILELANG_MHC", False)
+        torch_post = triton_head and not aiter_mode
+        if torch_post:
+            owners += (mhc.MHCPostOp,)
+        if triton_head:
+            _require_parameters(mhc.HCHeadOp.forward_hip,
+                                ('self', 'hidden_states', 'hc_fn', 'hc_scale', 'hc_base',
+                                 'rms_norm_eps', 'hc_eps'), {})
+            if not callable(getattr(import_module('torch').ops.vllm, 'hc_head_triton', None)):
+                raise MhcCompatibilityError('official mHC hc_head_triton is unavailable')
+            owners += (mhc.HCHeadOp,)
         for original in owners:
             if type(original.__new__(original)) is not original:
                 raise MhcCompatibilityError('another owner already selects an mHC OOT implementation')
@@ -686,6 +732,7 @@ def install() -> bool:
             declarations, runtime = _declare_aiter(
                 mhc, kernels, ir, backend, provider, split_k, mega,
                 mega_provider=mega_provider, mega_requires_pcp=mega_requires_pcp)
+            runtime.architecture = detected.architecture
             names = ('hcu_adapter_mhc_pre','hcu_adapter_mhc_fused',
                      'hcu_adapter_mhc_delayed','hcu_adapter_mhc_post',
                      'hcu_adapter_mhc_boundary','hcu_adapter_mhc_boundary_pre')
@@ -700,7 +747,13 @@ def install() -> bool:
             source_dir = Path(__file__).parent.parent / 'kernels'
             files += (source_dir / 'mhc_aiter.py', source_dir / 'mhc_post_5120_triton.py',
                       source_dir / 'mhc_boundary_triton.py')
-        content = dict(sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
+        # Boundary operations are registered functions, not OOT classes.
+        replacements = tuple(item[2] for item in declarations[:4 if aiter_mode else 2])
+        if torch_post:
+            replacements += (_torch_post(mhc, kernels),)
+        if triton_head:
+            replacements += (_triton_head(mhc),)
+        content = dict(triton_head=triton_head, sources=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files],
                        torch=torch.__version__, hip=torch.version.hip,
                        mode=mode, split_k=split_k,
                        delayed_fusion_requested=delayed_fusion_requested,
@@ -742,11 +795,11 @@ def install() -> bool:
             def factor_getter():
                 return factor
 
-            for owner, (_, _, replacement) in zip(owners, declarations):
+            for owner, replacement in zip(owners, replacements, strict=True):
                 owner.register_oot(replacement)
             envs.environment_variables[COMPILE_FACTOR] = factor_getter
             _publication = _Publication(os.getpid(), owners,
-                tuple(item[2] for item in declarations[:len(owners)]), envs, factor_getter, factor,
+                replacements, envs, factor_getter, factor,
                 mode, split_k, delayed_fusion_requested, provider, mega_provider, mega,
                 mega_requires_pcp)
             _check_publication(_publication)
@@ -758,7 +811,9 @@ def install() -> bool:
                       f'gfx938 W4A8 eager validated; Graph and other models pending'
                       if aiter_mode else
                       f'candidate {detected.architecture}/v0.33 official Torch pre/post and '
-                      f'public IR RMS via public OOT; post/head unchanged')
+                      f'public IR RMS via public OOT')
+            if triton_head:
+                detail += '; HC head via Core Triton'
             registry.register(op='vllm_mhc', impl=impl,
                 target='vllm.model_executor.layers.mhc.MHCPreOp',
                 mechanism=registry.MECH_SEAM, source=__name__, detail=detail)
