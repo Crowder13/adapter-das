@@ -636,10 +636,15 @@ def native_provider():
     return flash_mla_sparse_fwd
 
 
-@pytest.mark.parametrize('rows', [257, 4096])
+@pytest.mark.parametrize('rows,width,direct', [
+    (257, 640, False), (4096, 640, False),
+    (2304, 128, True), (2304, 640, True),
+    (4096, 128, True), (4096, 384, True), (4096, 640, True),
+    (2304, 384, True),
+])
 @torch.inference_mode()
 def test_native_prefill_output_lifetime_and_inverse_rope(
-    native_provider, monkeypatch, rows, record_property,
+    native_provider, monkeypatch, rows, width, direct, record_property,
 ):
     from contextlib import nullcontext
     from importlib.metadata import PackageNotFoundError, version
@@ -653,7 +658,9 @@ def test_native_prefill_output_lifetime_and_inverse_rope(
         wheel = None
     target = arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2611261254.g07ceff'
 
-    a = inputs(rows=rows, heads=64, width=640, kv_rows=700, device='cuda')
+    if arch == 'gfx938' and wheel == '1.2.0+dtk2610.torch2130.2612231610.g369f85':
+        target = direct
+    a = inputs(rows=rows, heads=64, width=width, kv_rows=700, device='cuda')
     angles = torch.randn(rows, 32, device='cuda')
     cos, sin = angles.cos()[:, None], angles.sin()[:, None]
 
@@ -663,7 +670,7 @@ def test_native_prefill_output_lifetime_and_inverse_rope(
         ptr = out.data_ptr()
         swap = kernel.can_swap_prefill_output(out)
         assert swap == enabled
-        with kernel.zero_copy_output_scope(out) if swap else nullcontext():
+        with kernel.zero_copy_output_scope(out, dsv4_direct=direct) if swap else nullcontext():
             assert kernel.try_prefill(**dict(a, output=out), provider=native_provider)
         changed = out.data_ptr() != ptr
         record_property('zero_copy_on' if enabled else 'zero_copy_off', changed)
@@ -753,6 +760,8 @@ def test_native_graph_fresh_inputs(native_provider):
 
 @pytest.mark.parametrize("case,expected", [
     ("full", [4096]),
+    ("tail", [2304]),
+    ("tail_oom", [2304, 2048, 256]),
     ("no_scope", [2048, 2048]),
     ("wrong_root", [2048, 2048]),
     ("guard_off", [2048, 2048]),
@@ -763,7 +772,7 @@ def test_native_graph_fresh_inputs(native_provider):
 ])
 def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
     # Shape-only views. The fake writer never reads or mutates the storage.
-    rows = 257 if case == "short" else 4096
+    rows = 257 if case == "short" else (2304 if case.startswith("tail") else 4096)
     q = torch.empty(1, 64, 512, dtype=torch.bfloat16).expand(rows, -1, -1)
     output = torch.empty(1, 64, 512, dtype=q.dtype).expand_as(q)
     root = q if case == "wrong_root" else output
@@ -776,7 +785,7 @@ def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
         seen.append(query.shape[0])
         if valid is not None:
             assert valid.eq(128).all()
-        if case == "oom" and len(seen) == 1:
+        if case in ("oom", "tail_oom") and len(seen) == 1:
             raise torch.OutOfMemoryError("full tile")
 
     monkeypatch.setattr(kernel, "_supported_device", lambda _: True)
@@ -785,7 +794,8 @@ def test_full_tile_requires_owned_prefill_output(monkeypatch, case, expected):
     monkeypatch.setattr(kernel, "_can_fuse_prefill_mask", lambda *_: case != "other_provider")
     monkeypatch.setattr(kernel, "_verified_output_provider", lambda *_: True)
     monkeypatch.setattr(kernel, "_write_prefill_tile", writer)
-    with kernel.zero_copy_output_scope(None if case == "no_scope" else root):
+    with kernel.zero_copy_output_scope(None if case == "no_scope" else root,
+                                       dsv4_direct=case.startswith("tail")):
         assert kernel.try_prefill(q, kv, selectors, lengths, 1., 512, 448, 64,
                                   None, output, provider=object())
     assert seen == expected
