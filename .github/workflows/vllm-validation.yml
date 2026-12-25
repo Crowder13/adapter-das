@@ -75,6 +75,9 @@ jobs:
         with:
           ref: ${{ inputs.source-commit || inputs.ref }}
           persist-credentials: false
+          # 由 pr-hcu-test.yml（pull_request_target）调用时会检出 fork PR 的 merge 提交；
+          # 来自 nightly 等非 PR 上下文时该输入不起作用
+          allow-unsafe-pr-checkout: true
       - name: Validate suite and reserved device
         env:
           SUITE: ${{ inputs.suite }}

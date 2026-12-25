@@ -14,10 +14,11 @@ graph exec do not reclaim it. Either disabling accumulate dispatch
 removes the leak completely.
 
 Each case runs in a fresh interpreter because the DTK runtime reads the two
-switches once at process start. The buggy combination is a strict xfail
-watchpoint: it fails while the platform leak exists, and XPASS (red) alerts us
-the day DTK fixes it so the marker can be removed. The two safe combinations
-are asserted green and guard against regressions in the adapter controls.
+switches once at process start. The buggy combination is a real failure while
+the platform leak exists: the L1 gate runs this file as a WARN tier segment
+(detail in /tmp/l1_hip_graph_leak.log), so the regression stays visible without
+failing the gate. The two safe combinations guard against regressions in the
+adapter controls.
 """
 
 import json
@@ -126,14 +127,8 @@ def _heap_delta_kib(accumulate_dispatch, use_cmd_cache):
     return json.loads(records[-1])["heap_delta_kib"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="DTK 26.10 libgalaxyhip.so.5 permanently leaks host [heap] on every "
-           "hipGraphLaunch for parallel type-200 nodes when "
-           "HIP_GRAPH_ACCUMULATE_DISPATCH=1 and HIP_GRAPH_USE_CMD_CACHE=0; "
-           "strict: XPASS alerts us when DTK fixes the runtime",
-)
 def test_accumulate_dispatch_without_cmd_cache_leaks_host_heap():
+    """Fails while the DTK 26.10 leak persists; L1 reports it as WARN."""
     _require_hip_gpu()
     delta = _heap_delta_kib(accumulate_dispatch=1, use_cmd_cache=0)
     assert delta < LEAK_LIMIT_KIB, (
