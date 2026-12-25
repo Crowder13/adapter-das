@@ -176,8 +176,16 @@ def build_backend(vendor):
                 from hcu_adapter.bridges.vllm import detect_hcu
 
                 dtype = args[6] if len(args) > 6 else kwargs.get('kv_cache_dtype')
-                if dtype != 'fp8_ds_mla' or not _glm5next_packed_nope(cfg, detect_hcu().architecture):
-                    raise ValueError('HCU GLM5Next NoPE D512 requires qualified packed KV without MTP')
+                if dtype != 'fp8_ds_mla':
+                    raise ValueError('HCU GLM5Next NoPE D512 requires fp8_ds_mla for this layer')
+                arch = detect_hcu().architecture
+                if not _glm5next_packed_nope(cfg, arch):
+                    if arch == 'gfx936':
+                        raise ValueError('HCU GLM5Next NoPE D512 on gfx936 requires packed KV without MTP')
+                    if arch == 'gfx938':
+                        raise ValueError('HCU GLM5Next NoPE D512 on gfx938 requires a supported '
+                                         'P/D configuration with fp8_ds_mla')
+                    raise ValueError(f'HCU GLM5Next NoPE D512 is unsupported on {arch}')
             super().__init__(*args, **kwargs)
             parallel = cfg.parallel_config
             self._glm_current_stream = (
