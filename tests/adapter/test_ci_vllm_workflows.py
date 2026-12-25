@@ -473,7 +473,7 @@ class WorkflowTests(unittest.TestCase):
         from ci import feishu_notify as notify
 
         gate = (ROOT / "ci/l1_gpu_gate.sh").read_text(encoding="utf-8")
-        self.assertIn("run_seg hip_graph_leak", gate)
+        self.assertIn("L1: hip_graph_leak WARN", gate)
         self.assertIn("tests/adapter/test_hip_graph_heap_leak.py", gate)
         pr = yaml.safe_load((ROOT / ".github/workflows/pr-hcu-test.yml").read_text(encoding="utf-8"))
         l1 = pr["jobs"]["l1"]

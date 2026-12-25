@@ -130,6 +130,10 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          # checkout 默认拒绝在 pull_request_target 下检出 fork PR 代码（防 pwn request）。
+          # 本 workflow 的本职就是在受控的只读上下文里跑 PR 代码：token 不入 .git/config、
+          # 权限仅 contents: read，所以显式放行。
+          allow-unsafe-pr-checkout: true
 
       - name: build whl
         id: build
@@ -218,6 +222,8 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          # pull_request_target 下检出 fork PR 代码必须显式放行（防 pwn request 的默认拒绝，
+          # 见上面的权限约束）
           allow-unsafe-pr-checkout: true
 
       - name: L0 gate
@@ -266,6 +272,8 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          # pull_request_target 下检出 fork PR 代码必须显式放行（防 pwn request 的默认拒绝，
+          # 见上面的权限约束）
           allow-unsafe-pr-checkout: true
 
       - name: install whl
@@ -534,6 +542,8 @@ jobs:
           fetch-depth: 1
           # Keep the token out of .git/config so PR code cannot read it.
           persist-credentials: false
+          # ref 是 build 检出的 PR merge 提交，fork PR 同样需要显式放行
+          allow-unsafe-pr-checkout: true
 
       - name: Verify vLLM checkout matches the staged build
         env:
