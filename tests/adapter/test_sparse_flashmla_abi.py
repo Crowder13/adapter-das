@@ -324,3 +324,27 @@ def test_cached_nope_backend_rechecks_current_config_before_native_init(monkeypa
         build(512)
     build(576)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("role,pcp,dp", [("kv_producer", 8, 1), ("kv_consumer", 1, 8)])
+def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
+    from hcu_adapter.infra import hcu_env
+
+    monkeypatch.setattr(hcu_env, "vllm_custom_ops_allowed", lambda: True)
+    ns = SimpleNamespace
+    text = ns(model_type="glm5_next_text", kv_lora_rank=512, qk_rope_head_dim=0,
+              index_kpool=4, n_routed_experts=288)
+    pc = ns(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=dp,
+            prefill_context_parallel_size=pcp, decode_context_parallel_size=1,
+            enable_expert_parallel=True, all2all_backend="deepep_low_latency")
+    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16, enforce_eager=pcp == 8),
+             parallel_config=pc, kernel_config=ns(moe_backend="deep_gemm"),
+             cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
+             kv_transfer_config=ns(kv_role=role, kv_connector="MooncakeConnector"))
+    assert kernel._glm5next_packed_nope(cfg, "gfx938")
+    for obj, key, value in [(pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
+                            (cfg.cache_config, "cache_dtype", "auto"),
+                            (cfg.kv_transfer_config, "kv_connector", "other")]:
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            assert not kernel._glm5next_packed_nope(cfg, "gfx938")

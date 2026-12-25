@@ -23,6 +23,26 @@ def _glm5next_packed_nope(cfg, architecture):
 
     model = getattr(cfg, 'model_config', None)
     text = getattr(model, 'hf_text_config', None)
+    if architecture == 'gfx938' and getattr(text, 'model_type', None) == 'glm5_next_text':
+        pc = cfg.parallel_config
+        kv = getattr(cfg, 'kv_transfer_config', None)
+        role = getattr(kv, 'kv_role', None)
+        if not (getattr(kv, 'kv_connector', None) == 'MooncakeConnector'
+                and ((role == 'kv_producer' and model.enforce_eager
+                      and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (8, 1))
+                     or (role == 'kv_consumer'
+                         and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (1, 8)))):
+            return False
+        return (
+            vllm_custom_ops_allowed()
+            and pc.tensor_parallel_size == pc.pipeline_parallel_size == pc.decode_context_parallel_size == 1
+            and pc.enable_expert_parallel and pc.all2all_backend == 'deepep_low_latency'
+            and cfg.kernel_config.moe_backend == 'deep_gemm'
+            and model.dtype == torch.bfloat16 and cfg.cache_config.cache_dtype == 'fp8_ds_mla'
+            and cfg.attention_config.hisparse_config is None
+            and (text.kv_lora_rank, text.qk_rope_head_dim, text.index_kpool) == (512, 0, 4)
+            and getattr(text, 'n_routed_experts', None) == 288
+        )
     if architecture != 'gfx936' or getattr(text, 'model_type', None) != 'glm5_next_text':
         return False
     parallel = cfg.parallel_config
