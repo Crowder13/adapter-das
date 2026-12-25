@@ -337,12 +337,14 @@ def test_glm5next_gfx938_pd(monkeypatch, role, pcp, dp):
     pc = ns(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=dp,
             prefill_context_parallel_size=pcp, decode_context_parallel_size=1,
             enable_expert_parallel=True, all2all_backend="deepep_low_latency")
-    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16, enforce_eager=pcp == 8),
+    cfg = ns(model_config=ns(hf_text_config=text, dtype=torch.bfloat16, enforce_eager=pcp == 8,
+                             quantization="hcu_glm5next_pd_channel_fp8"),
              parallel_config=pc, kernel_config=ns(moe_backend="deep_gemm"),
              cache_config=ns(cache_dtype="fp8_ds_mla"), attention_config=ns(hisparse_config=None),
              kv_transfer_config=ns(kv_role=role, kv_connector="MooncakeConnector"))
     assert kernel._glm5next_packed_nope(cfg, "gfx938")
-    for obj, key, value in [(pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
+    for obj, key, value in [(cfg.model_config, "quantization", "compressed-tensors"),
+                            (pc, "data_parallel_size", 4), (text, "kv_lora_rank", 448),
                             (cfg.cache_config, "cache_dtype", "auto"),
                             (cfg.kv_transfer_config, "kv_connector", "other")]:
         with monkeypatch.context() as patch:

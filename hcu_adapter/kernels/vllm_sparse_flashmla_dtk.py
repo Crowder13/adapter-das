@@ -27,7 +27,8 @@ def _glm5next_packed_nope(cfg, architecture):
         pc = cfg.parallel_config
         kv = getattr(cfg, 'kv_transfer_config', None)
         role = getattr(kv, 'kv_role', None)
-        if not (getattr(kv, 'kv_connector', None) == 'MooncakeConnector'
+        if not (getattr(model, 'quantization', None) == 'hcu_glm5next_pd_channel_fp8'
+                and getattr(kv, 'kv_connector', None) == 'MooncakeConnector'
                 and ((role == 'kv_producer' and model.enforce_eager
                       and (pc.prefill_context_parallel_size, pc.data_parallel_size) == (8, 1))
                      or (role == 'kv_consumer'
