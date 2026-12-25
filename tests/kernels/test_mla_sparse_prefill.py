@@ -842,3 +842,72 @@ def test_dsv4_direct_rejects_unowned_root(monkeypatch, case):
     with kernel.zero_copy_output_scope(root, dsv4_direct=True):
         assert kernel._ZERO_COPY_ROOT.get() is None
         assert not kernel._DSV4_DIRECT.get()
+
+
+@pytest.mark.parametrize("rows", [2304, 4096])
+@pytest.mark.parametrize("case", ["no_lengths", "width_256", "strided"])
+def test_direct_large_card_rejects_unqualified_selectors(monkeypatch, rows, case):
+    # Simulate the unbounded initial tile used on a 144 GiB card.
+    monkeypatch.setattr(kernel, "_supported_device", lambda _: True)
+    monkeypatch.setattr(kernel, "_prefill_tile_rows", len)
+    monkeypatch.setattr(kernel, "can_swap_prefill_output", lambda _: True)
+    monkeypatch.setattr(kernel, "_has_private_storage", lambda _: True)
+    monkeypatch.setattr(kernel, "_verified_output_provider", lambda *_: True)
+    import sys
+    from types import SimpleNamespace
+    provider = object()
+    monkeypatch.setitem(sys.modules, "flash_mla.flash_mla_interface",
+                        SimpleNamespace(flash_mla_sparse_fwd=provider))
+    monkeypatch.setattr(kernel, "triton", object())
+    q = torch.empty(1, 64, 512, dtype=torch.bfloat16).expand(rows, -1, -1)
+    output = torch.empty(1, 64, 512, dtype=q.dtype).expand_as(q)
+    indices = torch.empty(rows, 256 if case == "width_256" else 384, dtype=torch.int32)
+    if case == "strided":
+        indices = indices.t().contiguous().t()
+    lengths = None if case == "no_lengths" else torch.ones(rows, dtype=torch.int32)
+    seen = []
+    monkeypatch.setattr(kernel, "_write_prefill_tile", lambda tile, *_: seen.append(len(tile)))
+    with kernel.zero_copy_output_scope(output, dsv4_direct=True):
+        assert kernel.try_prefill(q, q[:1, :1], indices, lengths, 1., 512, 448, 64,
+                                  None, output, provider=provider)
+    assert seen == [2048, rows - 2048]
+
+
+@pytest.mark.parametrize("retry_twice", [False, True])
+def test_direct_tail_oom_writes_all_rows(monkeypatch, retry_twice):
+    # Use the real tile writer. Encode row IDs exactly in two BF16 columns.
+    rows = 2304
+    ids = torch.arange(rows)
+    q = torch.stack((ids // 128, ids % 128), dim=1).bfloat16().repeat(1, 256)
+    q = q[:, None, :].expand(-1, 64, -1)
+    out = torch.full_like(q, -1)
+    ptr = out.data_ptr()
+    indices = torch.zeros(rows, 128, dtype=torch.int32)
+    lengths = torch.full((rows,), 128, dtype=torch.int32)
+    calls = []
+
+    def provider(tile, *_):
+        calls.append(len(tile))
+        if len(tile) > (1024 if retry_twice else 2048):
+            raise torch.OutOfMemoryError("injected")
+        return tile.contiguous(), None, None
+
+    monkeypatch.setattr(kernel, "_supported_device", lambda _: True)
+    monkeypatch.setattr(kernel, "can_swap_prefill_output", lambda _: True)
+    monkeypatch.setattr(kernel, "_verified_output_provider", lambda *_: True)
+    # All selectors are valid. Only replace the device mask launch on CPU.
+    class Mask:
+        def __getitem__(self, grid):
+            return lambda dense, lengths, dest, *args, **kwargs: dest.copy_(dense)
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(kernel, "triton", SimpleNamespace(cdiv=lambda a, b: a // b,
+                                                        next_power_of_2=lambda n: n))
+    monkeypatch.setattr(kernel, "_mask_prefill_selectors", Mask())
+    monkeypatch.setattr(kernel, "_can_fuse_prefill_mask", lambda *_: True)
+    with kernel.zero_copy_output_scope(out, dsv4_direct=True):
+        assert kernel.try_prefill(q, q[:1, :1], indices, lengths, 1., 512, 448, 64,
+                                  None, out, provider=provider)
+    assert calls == ([2304, 2048, 1024, 1024, 256] if retry_twice else [2304, 2048, 256])
+    assert out.data_ptr() == ptr
+    assert torch.equal(out, q)

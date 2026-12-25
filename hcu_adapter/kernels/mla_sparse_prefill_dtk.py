@@ -212,6 +212,10 @@ def try_prefill(q, kv, indices, topk_length, scale, head_dim, nope_head_dim,
     # Try one owned output first. On OOM retry at the original 2048-row
     # tile size, including the 256-row remainder for a 2304-row tail.
     root = _ZERO_COPY_ROOT.get()
+    # Larger cards normally start with one full tile. Apply the same
+    # selector and ownership gates to direct V4 output on every device.
+    if _DSV4_DIRECT.get():
+        tile_rows = min(tile_rows, 2048)
     full_rows = _DSV4_ROWS if _DSV4_DIRECT.get() else (4096,)
     if (tile_rows == 2048 and q.shape[0] in full_rows and q.shape[1:] == (64, 512)
             and root is not None and root.shape == output.shape
