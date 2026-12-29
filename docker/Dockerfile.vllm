@@ -72,8 +72,8 @@ COPY ci/line_card.json /tmp/line_card.json
 
 # 1) 先装最小的 aux 组（torchvision/torchaudio）：torch/triton 大件与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
-#    版本钉死（PEP 440 的 ==<VERSION 公共版本> 会匹配 <版本>+dtk... 构建并取最新）；后续层
-#    不带版本号，pip 不会升级已安装的 adapter，只会补齐 extra 依赖。
+#    版本钉死（PEP 440 的 ==<VERSION 公共版本> 会匹配 <版本>+dtk... 构建并取最新）；
+#    后续层也钉同一公共版本，避免依赖冲突时 resolver 回退到其他线路的旧 hcu-adapter。
 RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
     ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
     [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
@@ -81,23 +81,35 @@ RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
         "hcu-adapter[hcu-runtime-aux]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 2) 内核组（aiter/flash_attn/deepgemm 等）
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[hcu-runtime-kernels]"
+RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
+    ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
+    [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+        "hcu-adapter[hcu-runtime-kernels]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 3) 主线同时维护多个框架：vllm 本体版本由 hcu-runtime-serve 的包依赖
 #    vllm==<target> 固定；这里仍取线卡目标供插件版本与镜像 tag 使用。
 RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targets"]["vllm"]["version"])' > /tmp/vllm-version && \
     grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' /tmp/vllm-version && \
+    ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)" && \
+    ADAPTER_BASE="${ADAPTER_BASE%%+*}" && \
+    [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
     HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[hcu-runtime-serve]"
+    "hcu-adapter[hcu-runtime-serve]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 4) vLLM 侧运行时依赖
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[vllm-runtime]"
+RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
+    ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
+    [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+        "hcu-adapter[vllm-runtime]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 5) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
-    "hcu-adapter[hcu-runtime]"
+RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
+    ADAPTER_BASE="${ADAPTER_BASE%%+*}"; \
+    [ -n "${ADAPTER_BASE}" ] || { echo "empty packaging/hcu-adapter/VERSION" >&2; exit 1; }; \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+        "hcu-adapter[hcu-runtime]==${ADAPTER_VERSION:-${ADAPTER_BASE}}"
 
 # 插件版本与线卡 vLLM 目标版本一致。
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps "hcu_vllm_das_plugin==$(cat /tmp/vllm-version)"

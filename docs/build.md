@@ -121,8 +121,10 @@ pip install "$(ls -t dist/hcu_adapter-*.whl | head -1)[sglang-runtime,sglang-dif
   扩散入口、`hcu-runtime` DTK vendor 栈（aiter/flash_attn/deep_ep/nixl/vllm 等）。
 - `hcu-runtime` 另有三个可独立安装的子 extra：`hcu-runtime-kernels`
   （aiter/flash_attn/deepgemm/sageattention-das 等内核）、`hcu-runtime-serve`
-  （vllm/tilelang/lmcache/mooncake/nixl/mori）、`hcu-runtime-aux`
+  （vllm/tilelang/mooncake/nixl/mori）、`hcu-runtime-aux`
   （torchvision/torchaudio）。
+  （`lmcache` 0.5.6 要求 `opentelemetry-api<=1.40.0`，与 `vllm 0.36.0` 的
+  `>=1.45.1` 冲突，main 暂时从 `hcu-runtime-serve` 移除，待兼容构建恢复。）
   `hcu-runtime` 通过自引用这三个子 extra 组合，包清单只在子 extra 维护一处
   （L0 校验组合关系）。镜像构建按子 extra 分 `RUN` 层、最后补装
   `hcu-runtime` 收尾，可避免单个 docker layer 超过仓库上限；torch/triton 是

@@ -149,7 +149,8 @@ hcu-runtime-serve = [
     # vLLM 本体按线卡目标钉死，避免 nightly 归档同时有 0.33/0.36 时解析到其他线路。
     "vllm==0.36.0",
     "tilelang",
-    "lmcache",
+    # lmcache 0.5.6 要求 opentelemetry-api<=1.40.0，与 vllm 0.36.0 的 >=1.45.1 冲突；
+    # 暂时不纳入 hcu-runtime-serve，等兼容 vllm 0.36 的 lmcache 构建后再恢复。
     "mooncake-transfer-engine",
     "nixl",
     # HCU MoRI RDMA library.
