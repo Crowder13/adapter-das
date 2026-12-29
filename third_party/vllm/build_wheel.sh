@@ -75,7 +75,7 @@ if [[ ! -x "$CARGO_HOME/bin/rustup" ]]; then
   wget -q -O /tmp/rustup-init \
     "${RUSTUP_UPDATE_ROOT}/dist/x86_64-unknown-linux-gnu/rustup-init"
   chmod +x /tmp/rustup-init
-  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0 --no-self-update
+  /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.95.0
 fi
 rustup toolchain install 1.95.0 --profile minimal --no-self-update
 rustup default 1.95.0
