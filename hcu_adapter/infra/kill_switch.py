@@ -38,6 +38,7 @@ SWITCHES = {
     "hy4_prefill_workspace": ("Plugin PCP KV workspace coalescing; startup-only native builder fallback", None),
 
     "vllm_paged_mqa_logits": ("Explicit non-MX vLLM/plugin paged MQA provider; startup refusal", None),
+    "mtp_kv_budget": ("Budget bundled MTP private KV on SGLang 1.0.0 (startup only)", None),
     "nextn_idle_metadata": ("Missing NEXTN idle KV metadata default (startup only)", None),
     "prefill_graph_driver": ("Breakable graph HIP stream query repair (startup only)", None),
     "vllm_inverse_rope": ("Plugin inverse RoPE; fresh-process stock fallback", None),

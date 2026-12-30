@@ -100,8 +100,35 @@ def _detection(module):
 def _template_manager(module):
     from sglang.srt.parser import template_detection
 
-    if not hasattr(template_detection, "is_qwen4_checkpoint"):
-        _add_rules(module, template_detection)
+    if hasattr(template_detection, "is_qwen4_checkpoint"):
+        return
+    _add_rules(module, template_detection)
+    cls = getattr(module, "TemplateManager", None)
+    original = getattr(cls, "load_chat_template", None)
+    if original is None or getattr(original, "_hcu_qwen4", False):
+        return
+
+    @wraps(original)
+    def load(self, tokenizer_manager, chat_template_arg, model_path):
+        result = original(self, tokenizer_manager, chat_template_arg, model_path)
+        # Qwen4 renders structured content in Python without a Jinja template.
+        # The host's string fallback would discard media before that renderer.
+        if chat_template_arg or self.jinja_template_content_format != "string":
+            return result
+        config = tokenizer_manager.model_config.hf_config
+        if (
+            _is_qwen4_checkpoint(config)
+            and _field(config, "vision_config") is not None
+            and self.chat_template_name is None
+            and self.python_chat_template is None
+            and not getattr(tokenizer_manager.tokenizer, "chat_template", None)
+            and not getattr(tokenizer_manager.processor, "chat_template", None)
+        ):
+            self._jinja_template_content_format = "openai"
+        return result
+
+    load._hcu_qwen4 = True
+    cls.load_chat_template = load
 
 
 def _reasoning(module):
