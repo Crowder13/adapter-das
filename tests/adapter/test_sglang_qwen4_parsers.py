@@ -221,6 +221,51 @@ def test_mixed_stream(detector_cls, text, content, counts):
         assert [c["arguments"]["count"] for c in detector.prev_tool_call_arr] == counts
 
 
+def _check_image_content():
+    from tempfile import NamedTemporaryFile
+
+    from sglang.srt.parser.jinja_template_utils import (
+        process_content_for_template_format,
+    )
+    from sglang.srt.parser.template_manager import TemplateManager
+
+    def content_format(config, template=None, explicit=None):
+        manager = TemplateManager()
+        tm = NS(
+            model_config=NS(hf_config=config),
+            tokenizer=NS(chat_template=template, get_vocab=lambda: {}),
+            processor=None,
+        )
+        manager.load_chat_template(tm, explicit, "local")
+        return manager.jinja_template_content_format
+
+    config = NS(
+        model_type="qwen4_exp",
+        text_config=NS(source_model_type="qwen4_moe"),
+        vision_config=NS(),
+    )
+    fmt = content_format(config)
+    images = []
+    msg = {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"url": "test.png"}},
+            {"type": "text", "text": "color?"},
+        ],
+    }
+    out = process_content_for_template_format(msg, fmt, images, [], [], [])
+    assert [item.url for item in images] == ["test.png"]
+    assert out["content"] == [{"type": "image"}, msg["content"][1]]
+    template = "{{ messages[0].content }}"
+    assert content_format(config, template) == "string"
+    with NamedTemporaryFile("w", suffix=".jinja") as f:
+        f.write(template)
+        f.flush()
+        assert content_format(config, explicit=f.name) == "string"
+    assert content_format(NS(model_type="qwen4_text")) == "string"
+    assert content_format(NS(model_type="qwen4_exp", vision_config=NS())) == "string"
+
+
 def _exercise_host(import_first):
     if not import_first:
         bridge.install()
@@ -242,6 +287,7 @@ def _exercise_host(import_first):
         assert ReasoningParser.DetectorMap["qwen4"] is before[1]
         assert FunctionCallParser.ToolCallParserEnum["qwen4"] is before[2]
         return
+    _check_image_content()
     template = "Reasoning effort is set to high. preserve_thinking <function= <parameter= <think></think>"
     assert detection.detect_reasoning_parser(template, None) == "qwen4"
     assert detection.detect_tool_call_parser(template, None) == "qwen4"
