@@ -172,9 +172,10 @@ python3 -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1]); print(z.read([n 
 
 ## 8. CI
 
-主线 SGLang/vLLM 镜像的 vLLM 本体、Core 和 Plugin 版本统一取自
-`ci/line_card.json` 的 `targets.vllm.version`；SGLang 插件版本继续读取
-`ci/line_version`。开发分支和 MR 均以 `main` 为基线。
+主线 SGLang/vLLM 镜像的 vLLM 本体和 Core 版本统一取自
+`ci/line_card.json` 的 `targets.vllm.version`；vLLM 镜像的 Plugin 同版本安装，
+SGLang 镜像不安装 vLLM 插件。SGLang 插件版本继续读取 `ci/line_version`。
+开发分支和 MR 均以 `main` 为基线。
 
 main 线的 nightly 由
 [.github/workflows/nightly-wheel.yml](../.github/workflows/nightly-wheel.yml)

@@ -4,7 +4,7 @@
 # HCU 官方 sglang 镜像（main 线）：DTK 基础镜像 + nightly 归档上的
 # torch/triton/vendor 栈 + 归档里的 hcu-adapter wheel（精确互锁同戳
 # sgl-kernel）+ 官方 sglang（--no-deps，依赖由 adapter extras 提供）
-# + 按 line card 版本安装的 vLLM 本体及插件。
+# + 按 line card 版本安装的 vLLM 本体及运行依赖。
 #
 # hcu-runtime 按子 extra（kernels/serve/aux）分 RUN 安装，避免单个
 # docker layer 超过镜像仓库上限；torch/triton 随最小的 aux 组落在第一层，
@@ -128,10 +128,6 @@ ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
     [ -n "${LINE_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
     pip install --no-cache-dir --no-deps "hcu_sglang_plugin==${LINE_VERSION}"
-
-# vLLM 插件版本与线卡 vLLM 目标版本一致
-RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
-    "hcu_vllm_das_plugin==$(cat /tmp/vllm-version)"
 
 # 构建完成后移除内网 pip 源，避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
