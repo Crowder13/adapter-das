@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 # Official sglang v0.5.22 runtime deps, platform-neutral subset only.
 # CUDA-only deps (sglang-kernel, flash-attn-4, flashinfer_python, ...) must stay out.
-# Shared pins follow the resident vllm 0.33.0 stack (sglang itself is installed
+# Shared pins follow the resident vllm 0.36.0 stack (sglang itself is installed
 # --no-deps): numba, compressed-tensors, openai. outlines / smg-grpc-servicer are
 # omitted because their outlines_core / grpcio pins conflict with vllm and sglang
 # imports them only lazily (--grammar-backend outlines, gRPC serving). See
@@ -48,8 +48,8 @@ sglang-runtime = [
     "tiktoken",
     "blobfile==3.0.0",
     "gguf",
-    "compressed-tensors==0.17.0",
-    "xgrammar==0.2.8",
+    "compressed-tensors==0.20.1",
+    "xgrammar==0.2.9",
     "llguidance>=1.7.6,<2.0.0",
     "interegular",
     "partial_json_parser",

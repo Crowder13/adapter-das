@@ -3,7 +3,8 @@
 
 # HCU 官方 sglang 镜像（main 线）：DTK 基础镜像 + nightly 归档上的
 # torch/triton/vendor 栈 + 归档里的 hcu-adapter wheel（精确互锁同戳
-# sgl-kernel）+ 官方 sglang（--no-deps，依赖由 adapter extras 提供）。
+# sgl-kernel）+ 官方 sglang（--no-deps，依赖由 adapter extras 提供）
+# + 按 line card 版本安装的 vLLM 本体及插件。
 #
 # hcu-runtime 按子 extra（kernels/serve/aux）分 RUN 安装，避免单个
 # docker layer 超过镜像仓库上限；torch/triton 随最小的 aux 组落在第一层，
@@ -70,6 +71,7 @@ RUN pip install --no-cache-dir amdsmi==1.0.0+630c16a6.dirty && \
 ARG ADAPTER_VERSION=
 COPY packaging/hcu-adapter/VERSION /tmp/hcu-adapter-version
 COPY ci/line_version /tmp/line-version
+COPY ci/line_card.json /tmp/line_card.json
 
 # 1) 先装多媒体 aux 组（torchvision、torchaudio、torchcodec），torch/triton 与同戳
 #    sgl-kernel 随 adapter 基础依赖一起落在这一层。首个 adapter 安装按线路
@@ -85,7 +87,7 @@ RUN ADAPTER_BASE="$(tr -d ' \t\r\n' < /tmp/hcu-adapter-version)"; \
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-kernels]"
 
-# 3) 服务组（tilelang/lmcache/mooncake/nixl）；vLLM 本体在 vllm-runtime extra，不在 SGLang 镜像里安装。
+# 3) 服务组（tilelang/lmcache/mooncake/nixl）
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime-serve]"
 
@@ -100,6 +102,15 @@ RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
 # 6) 收尾：hcu-runtime 自引用三个子 extra，确认整组已就位
 RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
     "hcu-adapter[hcu-runtime]"
+
+# 7) vLLM 本体按 line card 目标版本 --no-deps 安装；运行依赖由 vllm-runtime extra 补齐。
+RUN python3 -c 'import json; print(json.load(open("/tmp/line_card.json"))["targets"]["vllm"]["version"])' > /tmp/vllm-version && \
+    grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' /tmp/vllm-version && \
+    HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
+        "vllm==$(cat /tmp/vllm-version)"
+
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir \
+    "hcu-adapter[vllm-runtime]"
 
 # main 线不固定 sglang 版本，安装 PyPI 官方源最新版本
 ARG SGLANG_INDEX_URL=https://pypi.org/simple/
@@ -117,6 +128,10 @@ ENV SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 RUN LINE_VERSION="$(tr -d ' \t\r\n' < /tmp/line-version)"; \
     [ -n "${LINE_VERSION}" ] || { echo "empty ci/line_version" >&2; exit 1; }; \
     pip install --no-cache-dir --no-deps "hcu_sglang_plugin==${LINE_VERSION}"
+
+# vLLM 插件版本与线卡 vLLM 目标版本一致
+RUN HCU_ADAPTER_HOST=none pip install --no-cache-dir --no-deps \
+    "hcu_vllm_das_plugin==$(cat /tmp/vllm-version)"
 
 # 构建完成后移除内网 pip 源，避免运行时意外拉取内网依赖
 RUN rm -rf ~/.pip/pip.conf
